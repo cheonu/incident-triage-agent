@@ -9,9 +9,11 @@ digits, and datetime.fromisoformat only accepts that from 3.11.
 
 from __future__ import annotations
 
+import re
+from collections import Counter
 from datetime import datetime
 from typing import Any
-import re
+
 
 LEVELS = ("TRACE", "DEBUG", "INFO", "SUCCESS", "WARNING", "ERROR", "CRITICAL")
 
@@ -72,9 +74,6 @@ def parse_line(line: str) -> dict[str, Any]:
         "message": message.strip(),
     }
 
-
-# Message prefixes that mark conversation content. The delimiter is part of
-# each prefix, so "callerid lookup failed" is not matched.
 CONVERSATION_PREFIXES = ("caller:", "caller (", "assistant:", "assistant (")
 
 
@@ -136,13 +135,6 @@ def read_logs(lines: list[str], *, collected_at: str, tail_cap: int = 100,
                              + lines_cut_by_byte_cap
     masks_applied counts masks in kept lines that survived the byte cap.
     """
-    # TODO (Che): see the notes in the design discussion.
-    #   - validate caps first (negative -> ValueError); tail_cap=0 reads
-    #     nothing, and lines[-0:] is the whole list
-    #   - keep each kept line's mask count next to its record until the byte
-    #     cap has finished, then sum only the survivors
-    #   - cut the OLDEST kept lines first until the total is within byte_cap
-    #   - build dropped_by_reason once at the end from the dropped list
     if tail_cap < 0 or byte_cap <0:
         raise ValueError(f"caps must be 0 or more, got tail_cap={tail_cap}, byte_cap={byte_cap}")
 
@@ -167,8 +159,36 @@ def read_logs(lines: list[str], *, collected_at: str, tail_cap: int = 100,
             "message": masked["text"],
         }
         kept.append((record, masked["masks"]))
-    print(kept)
-    raise NotImplementedError
+
+    total = 0
+    for record, count in kept:
+        total += len(record["message"].encode("utf-8"))
+    cut = 0
+    while total > byte_cap:
+        record, count = kept.pop(0)
+        total -= len(record["message"].encode("utf-8"))
+        cut += 1
+
+    kept_records = []
+    masks_applied = 0
+    for record, count in kept:
+        kept_records.append(record)
+        masks_applied += count
+    dropped_by_reason = dict(Counter(d["reason"] for d in dropped))
+    
+    return {
+        "collected_at": collected_at,
+        "tail_cap": tail_cap,
+        "byte_cap": byte_cap,
+        "lines_read": len(lines),
+        "lines_beyond_cap": lines_beyond_cap,
+        "kept": kept_records,
+        "dropped": dropped,
+        "dropped_by_reason": dropped_by_reason,
+        "masks_applied": masks_applied,
+        "lines_cut_by_byte_cap": cut,
+    }
+
 
 
 
