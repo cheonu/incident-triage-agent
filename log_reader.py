@@ -1,0 +1,175 @@
+"""Unit 2a: read-only log reader for the CanAnswer incident triage agent.
+
+Step one: parse one raw `kubectl logs --timestamps` line into a record.
+Standard library only. No cluster, no model.
+
+Needs Python 3.11 or newer: kubectl timestamps carry nine fractional
+digits, and datetime.fromisoformat only accepts that from 3.11.
+"""
+
+from __future__ import annotations
+
+from datetime import datetime
+from typing import Any
+import re
+
+LEVELS = ("TRACE", "DEBUG", "INFO", "SUCCESS", "WARNING", "ERROR", "CRITICAL")
+
+
+def parse_line(line: str) -> dict[str, Any]:
+    """Parse one log line. Always returns a dict with the same five keys.
+
+    Parsed:   {parsed: True, timestamp, level, source, message}
+    Unparsed: {parsed: False, timestamp: kubectl UTC timestamp or None,
+               level: None, source: None, message: None}
+
+    Nothing from the text of an unparsed line is carried out.
+    """
+
+    def unparsed(timestamp: str | None = None) -> dict[str, Any]:
+        return {
+            "parsed": False,
+            "timestamp": timestamp,
+            "level": None,
+            "source": None,
+            "message": None,
+        }
+
+    line = line.strip()
+    if not line:
+        return unparsed()
+
+    parts = line.split(" ", 1)
+    timestamp = parts[0]
+    if not timestamp.endswith("Z"):
+        return unparsed()
+    try:
+        datetime.fromisoformat(timestamp[:-1] + "+00:00")
+    except ValueError:
+        return unparsed()
+
+    if len(parts) != 2:
+        return unparsed(timestamp)
+    fields = parts[1].split(" | ", 2)
+    if len(fields) != 3:
+        return unparsed(timestamp)
+    _app_time, level, remainder = fields
+
+    level = level.strip()
+    if level not in LEVELS:
+        return unparsed(timestamp)
+
+    source_and_message = remainder.split(" - ", 1)
+    if len(source_and_message) != 2:
+        return unparsed(timestamp)
+    source, message = source_and_message
+
+    return {
+        "parsed": True,
+        "timestamp": timestamp,
+        "level": level,
+        "source": source.strip(),
+        "message": message.strip(),
+    }
+
+
+# Message prefixes that mark conversation content. The delimiter is part of
+# each prefix, so "callerid lookup failed" is not matched.
+CONVERSATION_PREFIXES = ("caller:", "caller (", "assistant:", "assistant (")
+
+
+def classify_line(parsed: dict[str, Any]) -> dict[str, Any]:
+    """Decide keep or drop for one record from parse_line.
+
+    Always returns {keep, reason, timestamp}. A dropped line carries its
+    reason and timestamp only, never any of its text.
+      keep:  {keep: True,  reason: None,           timestamp}
+      drop:  {keep: False, reason: "unparseable",  timestamp}
+      drop:  {keep: False, reason: "conversation", timestamp}
+    """
+    def decision(keep: bool, reason: str | None) -> dict[str, Any]:
+        return {"keep": keep, "reason": reason, "timestamp": parsed["timestamp"]}
+
+    if not parsed["parsed"]:
+        return decision(False, "unparseable")        
+    if parsed["message"].strip().casefold().startswith(CONVERSATION_PREFIXES):
+        return decision(False, "conversation") 
+    return decision(True, None) 
+
+SID_PATTERN = re.compile(r"\b[A-Za-z]{2}[0-9a-fA-F]{32}\b")
+MASKED_PATTERN = re.compile(r"\*{3}\d+")
+LOOSE_PHONE_PATTERN = re.compile(r"[+(]?\d(?:[ \-.()]{0,2}\d){6,}")
+MASK_PATTERNS: tuple = (SID_PATTERN, MASKED_PATTERN, LOOSE_PHONE_PATTERN)
+MASK = "***"
+
+
+def mask_message(text: str) -> dict[str, Any]:
+    """Mask identifiers in one kept message. Pure function.
+
+    Returns {"text": the masked string, "masks": number of replacements}.
+    The count reports what the rules caught. It is not proof that nothing
+    slipped through, and it includes numbers the app already masked.
+    """
+    total = 0
+    for pattern in MASK_PATTERNS:
+        text, n = pattern.subn(MASK, text)
+        total += n
+    return {"text": text, "masks": total}
+
+def read_logs(lines: list[str], *, collected_at: str, tail_cap: int = 100,
+              byte_cap: int = 32_768) -> dict[str, Any]:
+    """Turn raw `kubectl logs --timestamps` lines into one evidence record.
+
+    Pure function: no I/O, no clock. The caller passes collected_at, the
+    time the logs were fetched. Raises ValueError for a negative cap.
+
+    Pipeline: tail cap, parse, classify, mask kept lines, byte cap.
+    The byte cap measures the UTF-8 bytes of kept message text only, so the
+    serialized record is larger once timestamps, sources and dropped
+    records are included. It is a backstop, not the normal limiter.
+
+    lines_beyond_cap counts only lines this function received beyond its
+    own tail cap. kubectl --tail already hides older lines, so this is not
+    the number of lines in the pod log.
+
+    Invariant: lines_read == lines_beyond_cap + len(kept) + len(dropped)
+                             + lines_cut_by_byte_cap
+    masks_applied counts masks in kept lines that survived the byte cap.
+    """
+    # TODO (Che): see the notes in the design discussion.
+    #   - validate caps first (negative -> ValueError); tail_cap=0 reads
+    #     nothing, and lines[-0:] is the whole list
+    #   - keep each kept line's mask count next to its record until the byte
+    #     cap has finished, then sum only the survivors
+    #   - cut the OLDEST kept lines first until the total is within byte_cap
+    #   - build dropped_by_reason once at the end from the dropped list
+    if tail_cap < 0 or byte_cap <0:
+        raise ValueError(f"caps must be 0 or more, got tail_cap={tail_cap}, byte_cap={byte_cap}")
+
+    start = max(len(lines) - tail_cap, 0)
+    examined = lines[start:]
+    lines_beyond_cap = start
+
+    kept = []
+    dropped = []
+
+    for line in examined:
+        parsed = parse_line(line)
+        decision = classify_line(parsed)
+        if not decision["keep"]:
+            dropped.append({"reason": decision["reason"], "timestamp": decision["timestamp"]})
+            continue
+        masked = mask_message(parsed["message"])
+        record = {
+            "timestamp": parsed["timestamp"],
+            "level": parsed["level"],
+            "source": parsed["source"],
+            "message": masked["text"],
+        }
+        kept.append((record, masked["masks"]))
+    print(kept)
+    raise NotImplementedError
+
+
+
+
