@@ -1,0 +1,78 @@
+{
+  "apiVersion": "v1",
+  "kind": "List",
+  "items": [
+    {
+      "apiVersion": "v1",
+      "kind": "Pod",
+      "metadata": {
+        "name": "receptionist-5c8d7f9b4d-x7k2q",
+        "namespace": "ns-prod",
+        "creationTimestamp": "2026-12-02T02:20:03Z",
+        "labels": {
+          "app": "receptionist"
+        }
+      },
+      "spec": {
+        "containers": [
+          {
+            "name": "receptionist",
+            "image": "ghcr.io/cheonu/smb-ai-receptionist:a5cc93b"
+          }
+        ]
+      },
+      "status": {
+        "phase": "Running",
+        "startTime": "2026-12-02T02:20:03Z",
+        "conditions": [
+          {
+            "type": "PodReadyToStartContainers",
+            "status": "True",
+            "lastTransitionTime": "2026-12-02T02:20:04Z",
+            "lastProbeTime": null
+          },
+          {
+            "type": "Initialized",
+            "status": "True",
+            "lastTransitionTime": "2026-12-02T02:20:03Z",
+            "lastProbeTime": null
+          },
+          {
+            "type": "Ready",
+            "status": "True",
+            "lastTransitionTime": "2026-12-02T02:20:09Z",
+            "lastProbeTime": null
+          },
+          {
+            "type": "ContainersReady",
+            "status": "True",
+            "lastTransitionTime": "2026-12-02T02:20:09Z",
+            "lastProbeTime": null
+          },
+          {
+            "type": "PodScheduled",
+            "status": "True",
+            "lastTransitionTime": "2026-12-02T02:20:03Z",
+            "lastProbeTime": null
+          }
+        ],
+        "containerStatuses": [
+          {
+            "name": "receptionist",
+            "ready": true,
+            "started": true,
+            "restartCount": 0,
+            "image": "ghcr.io/cheonu/smb-ai-receptionist:a5cc93b",
+            "imageID": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "state": {
+              "running": {
+                "startedAt": "2026-12-02T02:20:04Z"
+              }
+            },
+            "lastState": {}
+          }
+        ]
+      }
+    }
+  ]
+}

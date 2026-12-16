@@ -1,0 +1,86 @@
+{
+  "apiVersion": "v1",
+  "kind": "List",
+  "items": [
+    {
+      "apiVersion": "v1",
+      "kind": "Pod",
+      "metadata": {
+        "name": "receptionist-6b9c4d8f7c-m4p8z",
+        "namespace": "ns-demo",
+        "creationTimestamp": "2026-11-29T02:24:58Z",
+        "labels": {
+          "app": "receptionist-demo",
+          "client": "demo"
+        }
+      },
+      "spec": {
+        "containers": [
+          {
+            "name": "receptionist",
+            "image": "ghcr.io/cheonu/smb-ai-receptionist:6ce81d8"
+          }
+        ]
+      },
+      "status": {
+        "phase": "Running",
+        "startTime": "2026-11-29T02:24:58Z",
+        "conditions": [
+          {
+            "type": "PodReadyToStartContainers",
+            "status": "True",
+            "lastTransitionTime": "2026-12-01T02:59:46Z",
+            "lastProbeTime": null
+          },
+          {
+            "type": "Initialized",
+            "status": "True",
+            "lastTransitionTime": "2026-11-29T02:24:58Z",
+            "lastProbeTime": null
+          },
+          {
+            "type": "Ready",
+            "status": "True",
+            "lastTransitionTime": "2026-12-01T03:00:00Z",
+            "lastProbeTime": null
+          },
+          {
+            "type": "ContainersReady",
+            "status": "True",
+            "lastTransitionTime": "2026-12-01T03:00:00Z",
+            "lastProbeTime": null
+          },
+          {
+            "type": "PodScheduled",
+            "status": "True",
+            "lastTransitionTime": "2026-11-29T02:24:58Z",
+            "lastProbeTime": null
+          }
+        ],
+        "containerStatuses": [
+          {
+            "name": "receptionist",
+            "ready": true,
+            "started": true,
+            "restartCount": 1,
+            "image": "ghcr.io/cheonu/smb-ai-receptionist:6ce81d8",
+            "imageID": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "state": {
+              "running": {
+                "startedAt": "2026-12-01T02:59:47Z"
+              }
+            },
+            "lastState": {
+              "terminated": {
+                "reason": "Unknown",
+                "exitCode": 255,
+                "startedAt": "2026-11-29T02:24:58Z",
+                "finishedAt": "2026-12-01T02:59:35Z"
+              }
+            }
+          }
+        ]
+      }
+    }
+  ]
+}

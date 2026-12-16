@@ -1,0 +1,56 @@
+{
+  "apiVersion": "apps/v1",
+  "kind": "Deployment",
+  "metadata": {
+    "name": "receptionist",
+    "namespace": "ns-prod",
+    "creationTimestamp": "2026-11-15T04:36:34Z",
+    "generation": 155,
+    "annotations": {
+      "deployment.kubernetes.io/revision": "80"
+    }
+  },
+  "spec": {
+    "replicas": 1,
+    "selector": {
+      "matchLabels": {
+        "app": "receptionist"
+      }
+    },
+    "template": {
+      "spec": {
+        "containers": [
+          {
+            "name": "receptionist",
+            "image": "ghcr.io/cheonu/smb-ai-receptionist:a5cc93b"
+          }
+        ]
+      }
+    }
+  },
+  "status": {
+    "observedGeneration": 155,
+    "replicas": 1,
+    "updatedReplicas": 1,
+    "readyReplicas": 1,
+    "availableReplicas": 1,
+    "conditions": [
+      {
+        "type": "Available",
+        "status": "True",
+        "reason": "MinimumReplicasAvailable",
+        "message": "Deployment has minimum availability.",
+        "lastUpdateTime": "2026-12-02T02:20:09Z",
+        "lastTransitionTime": "2026-12-02T02:20:09Z"
+      },
+      {
+        "type": "Progressing",
+        "status": "True",
+        "reason": "NewReplicaSetAvailable",
+        "message": "ReplicaSet \"receptionist-5c8d7f9b4d\" has successfully progressed.",
+        "lastUpdateTime": "2026-12-02T02:20:09Z",
+        "lastTransitionTime": "2026-11-15T04:36:34Z"
+      }
+    ]
+  }
+}
