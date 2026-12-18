@@ -1,0 +1,84 @@
+# Read-only identity for the CanAnswer incident triage agent (Unit 2c).
+#
+# What it can do: get and list pods, pod logs, deployments and events,
+# in the two client namespaces only: default and client-demo.
+# What it cannot do: read secrets, exec into pods, port-forward, create,
+# update, patch or delete anything, or see any other namespace.
+#
+# This file holds no credential. The token is a separate decision.
+#
+# Apply once, from the Mac, through the tunnel:
+#   kubectl apply -f k8s/triage-reader-rbac.yaml
+# Remove everything it created:
+#   kubectl delete -f k8s/triage-reader-rbac.yaml
+
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: triage-reader
+  namespace: default
+  labels:
+    app.kubernetes.io/name: incident-triage-agent
+automountServiceAccountToken: false
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: triage-reader
+  namespace: default
+  labels:
+    app.kubernetes.io/name: incident-triage-agent
+rules:
+  - apiGroups: [""]
+    resources: ["pods", "pods/log", "events"]
+    verbs: ["get", "list"]
+  - apiGroups: ["apps"]
+    resources: ["deployments"]
+    verbs: ["get", "list"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: triage-reader
+  namespace: default
+  labels:
+    app.kubernetes.io/name: incident-triage-agent
+subjects:
+  - kind: ServiceAccount
+    name: triage-reader
+    namespace: default
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: triage-reader
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: triage-reader
+  namespace: client-demo
+  labels:
+    app.kubernetes.io/name: incident-triage-agent
+rules:
+  - apiGroups: [""]
+    resources: ["pods", "pods/log", "events"]
+    verbs: ["get", "list"]
+  - apiGroups: ["apps"]
+    resources: ["deployments"]
+    verbs: ["get", "list"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: triage-reader
+  namespace: client-demo
+  labels:
+    app.kubernetes.io/name: incident-triage-agent
+subjects:
+  - kind: ServiceAccount
+    name: triage-reader
+    namespace: default
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: triage-reader
