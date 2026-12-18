@@ -5,7 +5,8 @@
 # What it cannot do: read secrets, exec into pods, port-forward, create,
 # update, patch or delete anything, or see any other namespace.
 #
-# This file holds no credential. The token is a separate decision.
+# This file holds no credential. The last object asks Kubernetes to
+# issue a long-lived token; the token itself never appears here.
 #
 # Apply once, from the Mac, through the tunnel:
 #   kubectl apply -f k8s/triage-reader-rbac.yaml
@@ -82,3 +83,18 @@ roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: Role
   name: triage-reader
+---
+# Long-lived token for triage-reader. This manifest holds no token value:
+# Kubernetes fills in data.token after apply. Revoke the token by deleting
+# this Secret; a new one can be made by applying the file again.
+#   kubectl -n default delete secret triage-reader-token
+apiVersion: v1
+kind: Secret
+metadata:
+  name: triage-reader-token
+  namespace: default
+  labels:
+    app.kubernetes.io/name: incident-triage-agent
+  annotations:
+    kubernetes.io/service-account.name: triage-reader
+type: kubernetes.io/service-account-token
