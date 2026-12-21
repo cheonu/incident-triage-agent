@@ -1,0 +1,263 @@
+"""Unit 2c tests. A fake kubectl serves the committed fixtures: no cluster."""
+import io
+import json
+import os
+import subprocess
+import sys
+import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from pathlib import Path
+from unittest import mock
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+import live_collector  # noqa: E402
+from live_collector import (TARGETS, KubectlError, collect_host,  # noqa: E402
+                            run_kubectl)
+from k8s_reader import read_deployment  # noqa: E402
+
+FIXTURES = Path(__file__).resolve().parent / "fixtures"
+KEYS = {"host", "namespace", "deployment", "pods", "logs", "errors"}
+LOG_TEXT = (
+    "2026-12-16T15:59:01Z 2026-12-16 10:59:01.123 | INFO     | a:b:1 - ok\n"
+    "2026-12-16T15:59:02Z 2026-12-16 10:59:02.123 | INFO     | "
+    "pipeline.llm_brain:run:96 - caller: my name is John, 519-555-0148\n"
+    "2026-12-16T15:59:03Z 2026-12-16 10:59:03.123 | ERROR    | "
+    "app.main:sms:639 - SMS to 5195550148 rejected\n")
+
+
+def deploy_args(ns):
+    return ["-n", ns, "get", "deployment/receptionist", "-o", "json"]
+
+
+def pods_args(ns, selector):
+    return ["-n", ns, "get", "pods", "-l", selector, "-o", "json"]
+
+
+def logs_args(ns):
+    return ["-n", ns, "logs", "deployment/receptionist", "-c",
+            "receptionist", "--since=1h", "--tail=5000", "--timestamps"]
+
+
+class FakeKubectl:
+    """Answers the three expected commands from fixture files."""
+
+    def __init__(self, env, ns, selector, overrides=None):
+        self.calls = []
+        self.answers = {
+            tuple(deploy_args(ns)):
+                (FIXTURES / env / "deployment.json").read_text(),
+            tuple(pods_args(ns, selector)):
+                (FIXTURES / env / "pods.json").read_text(),
+            tuple(logs_args(ns)): LOG_TEXT,
+        }
+        self.answers.update(overrides or {})
+
+    def __call__(self, args):
+        self.calls.append(list(args))
+        answer = self.answers.get(tuple(args))
+        if answer is None:
+            raise AssertionError(f"unexpected kubectl call: {args}")
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+
+class Clock:
+    def __init__(self):
+        self.n = 0
+
+    def __call__(self):
+        self.n += 1
+        return f"2026-12-16T16:00:{self.n:02d}Z"
+
+
+def prod(overrides=None):
+    fake = FakeKubectl("prod", "default", "app=receptionist", overrides)
+    return collect_host("cananswer.ca", "default", kubectl=fake,
+                        clock=Clock()), fake
+
+
+class TargetsTests(unittest.TestCase):
+    def test_one_namespace_per_host_and_no_shared_namespace(self):
+        self.assertEqual(len(set(TARGETS.values())), len(TARGETS))
+        self.assertEqual(TARGETS["cananswer.ca"], "default")
+        self.assertEqual(TARGETS["demo.cananswer.ca"], "client-demo")
+
+
+class CollectHostHappyPathTests(unittest.TestCase):
+    def test_prod_all_three_sources(self):
+        r, fake = prod()
+        self.assertEqual(set(r), KEYS)
+        self.assertEqual((r["host"], r["namespace"], r["errors"]),
+                         ("cananswer.ca", "default", []))
+        self.assertEqual(r["deployment"]["revision"], 80)
+        self.assertEqual(r["pods"]["pod_count"], 1)
+        self.assertEqual(r["logs"]["dropped_by_reason"], {"conversation": 1})
+
+    def test_exact_commands_in_order(self):
+        _, fake = prod()
+        self.assertEqual(fake.calls, [
+            deploy_args("default"),
+            pods_args("default", "app=receptionist"),
+            logs_args("default")])
+
+    def test_demo_uses_deployment_selector(self):
+        selector = "app=receptionist-demo,client=demo"
+        fake = FakeKubectl("demo", "client-demo", selector)
+        r = collect_host("demo.cananswer.ca", "client-demo", kubectl=fake,
+                         clock=Clock())
+        self.assertEqual(fake.calls[1], pods_args("client-demo", selector))
+        self.assertEqual(r["pods"]["pods"][0]["restart_count"], 1)
+
+    def test_each_source_has_its_own_fetch_time(self):
+        r, _ = prod()
+        self.assertEqual(r["deployment"]["collected_at"],
+                         "2026-12-16T16:00:01Z")
+        self.assertEqual(r["pods"]["collected_at"], "2026-12-16T16:00:02Z")
+        self.assertEqual(r["logs"]["collected_at"], "2026-12-16T16:00:03Z")
+
+    def test_deployment_matches_reader_exactly(self):
+        r, _ = prod()
+        raw = json.loads((FIXTURES / "prod" / "deployment.json").read_text())
+        self.assertEqual(r["deployment"],
+                         read_deployment(raw,
+                                         collected_at="2026-12-16T16:00:01Z"))
+
+    def test_caller_text_never_in_record(self):
+        dumped = json.dumps(prod()[0])
+        for secret in ("John", "519-555", "5195550148"):
+            self.assertNotIn(secret, dumped)
+
+
+class CollectHostFailureTests(unittest.TestCase):
+    def test_deployment_fails_pods_skipped_logs_still_run(self):
+        r, fake = prod({tuple(deploy_args("default")):
+                        KubectlError("kubectl_error", "Forbidden")})
+        self.assertIsNone(r["deployment"])
+        self.assertIsNone(r["pods"])
+        self.assertIsNotNone(r["logs"])
+        self.assertEqual([(e["source"], e["type"]) for e in r["errors"]],
+                         [("deployment", "kubectl_error"),
+                          ("pods", "skipped")])
+        self.assertNotIn("get", [c[2] for c in fake.calls if "pods" in c])
+
+    def test_deployment_bad_json(self):
+        r, _ = prod({tuple(deploy_args("default")): "not json {"})
+        self.assertEqual([(e["source"], e["type"]) for e in r["errors"]],
+                         [("deployment", "invalid_response"),
+                          ("pods", "skipped")])
+
+    def test_deployment_wrong_shape(self):
+        pods_text = (FIXTURES / "prod" / "pods.json").read_text()
+        r, _ = prod({tuple(deploy_args("default")): pods_text})
+        self.assertEqual(r["errors"][0]["type"], "invalid_response")
+        self.assertIn("Deployment", r["errors"][0]["message"])
+
+    def test_no_selector_skips_pods(self):
+        raw = json.loads((FIXTURES / "prod" / "deployment.json").read_text())
+        del raw["spec"]["selector"]
+        r, fake = prod({tuple(deploy_args("default")): json.dumps(raw)})
+        self.assertIsNotNone(r["deployment"])
+        self.assertIsNone(r["pods"])
+        self.assertEqual(r["errors"],
+                         [{"source": "pods", "type": "skipped",
+                           "message": "no selector from the Deployment"}])
+        self.assertEqual(len(fake.calls), 2)  # deployment and logs only
+
+    def test_pods_timeout(self):
+        r, _ = prod({tuple(pods_args("default", "app=receptionist")):
+                     KubectlError("timeout", "kubectl did not finish")})
+        self.assertIsNone(r["pods"])
+        self.assertIsNotNone(r["deployment"])
+        self.assertIsNotNone(r["logs"])
+        self.assertEqual(r["errors"][0]["type"], "timeout")
+
+    def test_pods_wrong_shape(self):
+        r, _ = prod({tuple(pods_args("default", "app=receptionist")): "{}"})
+        self.assertEqual(r["errors"][0]["source"], "pods")
+        self.assertEqual(r["errors"][0]["type"], "invalid_response")
+
+    def test_logs_failure(self):
+        r, _ = prod({tuple(logs_args("default")):
+                     KubectlError("kubectl_error", "container not found")})
+        self.assertIsNone(r["logs"])
+        self.assertEqual(r["errors"],
+                         [{"source": "logs", "type": "kubectl_error",
+                           "message": "container not found"}])
+
+    def test_every_failure_keeps_full_shape(self):
+        boom = KubectlError("kubectl_missing", "kubectl was not found")
+        r, _ = prod({tuple(deploy_args("default")): boom,
+                     tuple(logs_args("default")): boom})
+        self.assertEqual(set(r), KEYS)
+        self.assertEqual((r["deployment"], r["pods"], r["logs"]),
+                         (None, None, None))
+        json.dumps(r)
+
+
+class RunKubectlTests(unittest.TestCase):
+    def test_refuses_write_verbs_without_running(self):
+        runner = mock.Mock()
+        for verb in ("delete", "apply", "exec", "patch", "scale"):
+            with self.assertRaises(ValueError):
+                run_kubectl(["-n", "default", verb, "pod/x"],
+                            kubeconfig="k", runner=runner)
+        runner.assert_not_called()
+
+    def test_uses_given_kubeconfig(self):
+        runner = mock.Mock(return_value=mock.Mock(stdout="{}"))
+        run_kubectl(deploy_args("default"), kubeconfig="/k/triage",
+                    runner=runner)
+        command = runner.call_args.args[0]
+        self.assertEqual(command[:3], ["kubectl", "--kubeconfig", "/k/triage"])
+
+    def test_error_uses_stderr_never_stdout(self):
+        exc = subprocess.CalledProcessError(
+            1, "kubectl", output="caller: John 5195550148",
+            stderr="Error from server (Forbidden)")
+        with self.assertRaises(KubectlError) as ctx:
+            run_kubectl(logs_args("default"), kubeconfig="k",
+                        runner=mock.Mock(side_effect=exc))
+        self.assertEqual(ctx.exception.message,
+                         "Error from server (Forbidden)")
+        self.assertNotIn("John", ctx.exception.message)
+
+    def test_timeout_and_missing_kubectl(self):
+        for side_effect, kind in (
+                (subprocess.TimeoutExpired("kubectl", 20), "timeout"),
+                (FileNotFoundError(), "kubectl_missing")):
+            with self.assertRaises(KubectlError) as ctx:
+                run_kubectl(deploy_args("default"), kubeconfig="k",
+                            runner=mock.Mock(side_effect=side_effect))
+            self.assertEqual(ctx.exception.kind, kind)
+
+    def test_error_message_capped(self):
+        exc = subprocess.CalledProcessError(1, "kubectl", stderr="x" * 5000)
+        with self.assertRaises(KubectlError) as ctx:
+            run_kubectl(deploy_args("default"), kubeconfig="k",
+                        runner=mock.Mock(side_effect=exc))
+        self.assertEqual(len(ctx.exception.message), 500)
+
+
+class MainTests(unittest.TestCase):
+    def test_refuses_without_kubeconfig_env(self):
+        with mock.patch.dict(os.environ, {}, clear=True), \
+                mock.patch.object(live_collector, "run") as run, \
+                redirect_stderr(io.StringIO()):
+            self.assertEqual(live_collector.main([]), 2)
+        run.assert_not_called()
+
+    def test_refuses_missing_file(self):
+        env = {"TRIAGE_KUBECONFIG": "/nonexistent/triage"}
+        with mock.patch.dict(os.environ, env, clear=True), \
+                mock.patch.object(live_collector, "run") as run, \
+                redirect_stderr(io.StringIO()):
+            self.assertEqual(live_collector.main([]), 2)
+        run.assert_not_called()
+
+    def test_unknown_host_rejected(self):
+        with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            live_collector.main(["--host", "evil.example"])
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -17,13 +17,25 @@ from typing import Any
 
 LEVELS = ("TRACE", "DEBUG", "INFO", "SUCCESS", "WARNING", "ERROR", "CRITICAL")
 
+ACCESS_PATTERN = re.compile(
+    r'(?P<level>[A-Z]+):\s+\S+ - '
+    r'"(?P<method>[A-Z]+) (?P<path>\S+) HTTP/[0-9.]+" '
+    r'(?P<status>\d{3})(?:\s|$)'
+)
 
 def parse_line(line: str) -> dict[str, Any]:
-    """Parse one log line. Always returns a dict with the same five keys.
+    """Parse one log line. Always returns a dict with the same six keys.
 
-    Parsed:   {parsed: True, timestamp, level, source, message}
+    Two formats are recognized after the kubectl UTC timestamp:
+      loguru:  <app time> | LEVEL | module:function:line - message
+      uvicorn access:  LEVEL:  <client> - "METHOD /path HTTP/x" STATUS ...
+    For access lines the client address is never stored, the query string
+    is cut from the path, and status is an int. For loguru lines status is
+    always None, even if a number appears in the message.
+
+    Parsed:   {parsed: True, timestamp, level, source, message, status}
     Unparsed: {parsed: False, timestamp: kubectl UTC timestamp or None,
-               level: None, source: None, message: None}
+               level: None, source: None, message: None, status: None}
 
     Nothing from the text of an unparsed line is carried out.
     """
@@ -35,6 +47,7 @@ def parse_line(line: str) -> dict[str, Any]:
             "level": None,
             "source": None,
             "message": None,
+            "status": None,
         }
 
     line = line.strip()
@@ -52,15 +65,29 @@ def parse_line(line: str) -> dict[str, Any]:
 
     if len(parts) != 2:
         return unparsed(timestamp)
+    match = ACCESS_PATTERN.match(parts[1])
+    if match:
+        level = match.group("level")
+        if level not in LEVELS:
+            return unparsed(timestamp)
+        path = match.group("path").split("?", 1)[0]
+        status = int(match.group("status"))
+        return {
+            "parsed": True,
+            "timestamp": timestamp,
+            "level": level,
+            "source": "uvicorn.access",
+            "message": f'{match.group("method")} {path} {status}',
+            "status": status,
+        }
+
     fields = parts[1].split(" | ", 2)
     if len(fields) != 3:
         return unparsed(timestamp)
     _app_time, level, remainder = fields
-
     level = level.strip()
     if level not in LEVELS:
         return unparsed(timestamp)
-
     source_and_message = remainder.split(" - ", 1)
     if len(source_and_message) != 2:
         return unparsed(timestamp)
@@ -72,6 +99,7 @@ def parse_line(line: str) -> dict[str, Any]:
         "level": level,
         "source": source.strip(),
         "message": message.strip(),
+        "status": None,
     }
 
 CONVERSATION_PREFIXES = ("caller:", "caller (", "assistant:", "assistant (")
@@ -93,6 +121,8 @@ def classify_line(parsed: dict[str, Any]) -> dict[str, Any]:
         return decision(False, "unparseable")        
     if parsed["message"].strip().casefold().startswith(CONVERSATION_PREFIXES):
         return decision(False, "conversation") 
+    if parsed["source"] == "uvicorn.access" and parsed["status"] in  range (200, 300):
+        return decision(False, "access_ok")
     return decision(True, None) 
 
 SID_PATTERN = re.compile(r"\b[A-Za-z]{2}[0-9a-fA-F]{32}\b")
@@ -114,6 +144,22 @@ def mask_message(text: str) -> dict[str, Any]:
         text, n = pattern.subn(MASK, text)
         total += n
     return {"text": text, "masks": total}
+
+def _utc(timestamp):
+    return datetime.fromisoformat(timestamp[:-1] + "+00:00")
+
+def summarize_access(times):
+    summary = {"count": len(times), "first": None, "last": None, "largest_gap_seconds": None}
+    if not times:
+        return summary
+    summary["first"] = times[0]
+    summary["last"] = times[-1]
+    for earlier, later in zip(times, times[1:]):
+        gap = (_utc(later) - _utc(earlier)).total_seconds()
+        if summary["largest_gap_seconds"] is None or gap > summary["largest_gap_seconds"]:
+            summary["largest_gap_seconds"] = gap
+    return summary
+
 
 def read_logs(lines: list[str], *, collected_at: str, tail_cap: int = 100,
               byte_cap: int = 32_768) -> dict[str, Any]:
@@ -138,18 +184,18 @@ def read_logs(lines: list[str], *, collected_at: str, tail_cap: int = 100,
     if tail_cap < 0 or byte_cap <0:
         raise ValueError(f"caps must be 0 or more, got tail_cap={tail_cap}, byte_cap={byte_cap}")
 
-    start = max(len(lines) - tail_cap, 0)
-    examined = lines[start:]
-    lines_beyond_cap = start
-
     kept = []
     dropped = []
+    access_ok_times = []
 
-    for line in examined:
+    for line in lines:
         parsed = parse_line(line)
         decision = classify_line(parsed)
         if not decision["keep"]:
-            dropped.append({"reason": decision["reason"], "timestamp": decision["timestamp"]})
+            if decision["reason"] == "access_ok":
+                access_ok_times.append(decision["timestamp"])
+            else:
+                dropped.append({"reason": decision["reason"], "timestamp": decision["timestamp"]})
             continue
         masked = mask_message(parsed["message"])
         record = {
@@ -157,8 +203,13 @@ def read_logs(lines: list[str], *, collected_at: str, tail_cap: int = 100,
             "level": parsed["level"],
             "source": parsed["source"],
             "message": masked["text"],
+            "status": parsed["status"],
         }
         kept.append((record, masked["masks"]))
+    
+    start = max(len(kept) - tail_cap, 0)
+    kept = kept[start:]
+    lines_beyond_cap = start
 
     total = 0
     for record, count in kept:
@@ -175,7 +226,9 @@ def read_logs(lines: list[str], *, collected_at: str, tail_cap: int = 100,
         kept_records.append(record)
         masks_applied += count
     dropped_by_reason = dict(Counter(d["reason"] for d in dropped))
-    
+    summary = summarize_access(access_ok_times)
+    if summary["count"]:
+        dropped_by_reason["access_ok"] = summary["count"]
     return {
         "collected_at": collected_at,
         "tail_cap": tail_cap,
@@ -185,10 +238,10 @@ def read_logs(lines: list[str], *, collected_at: str, tail_cap: int = 100,
         "kept": kept_records,
         "dropped": dropped,
         "dropped_by_reason": dropped_by_reason,
+        "access_ok_summary": summary,
         "masks_applied": masks_applied,
         "lines_cut_by_byte_cap": cut,
     }
-
 
 
 

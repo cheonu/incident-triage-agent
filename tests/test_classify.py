@@ -11,7 +11,13 @@ PREFIX = TS + " 2026-12-11 10:33:29.123 | "
 
 def record(message, level="INFO"):
     return {"parsed": True, "timestamp": TS, "level": level,
-            "source": "a:b:1", "message": message}
+            "source": "a:b:1", "message": message, "status": None}
+
+
+def access(status):
+    return {"parsed": True, "timestamp": TS, "level": "INFO",
+            "source": "uvicorn.access",
+            "message": f"GET /healthz {status}", "status": status}
 
 
 def dropped(reason, timestamp=TS):
@@ -62,6 +68,20 @@ class ClassifyLineTests(unittest.TestCase):
         for rec in (record("caller: x"), record("ok"), parse_line("")):
             self.assertEqual(set(classify_line(rec)),
                              {"keep", "reason", "timestamp"})
+
+
+class AccessClassifyTests(unittest.TestCase):
+    def test_2xx_dropped_as_access_ok(self):
+        for status in (200, 204, 299):
+            self.assertEqual(classify_line(access(status)),
+                             dropped("access_ok"))
+
+    def test_non_2xx_kept(self):
+        for status in (199, 301, 403, 404, 500, 503):
+            self.assertTrue(classify_line(access(status))["keep"], status)
+
+    def test_loguru_line_without_status_unaffected(self):
+        self.assertTrue(classify_line(record("GET /healthz 200"))["keep"])
 
 
 if __name__ == "__main__":
