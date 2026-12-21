@@ -1,0 +1,2 @@
+# Units 1 and 2 need nothing. Unit 3 (the MCP server) needs this.
+mcp==2.4.0

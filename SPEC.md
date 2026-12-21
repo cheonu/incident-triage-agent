@@ -93,11 +93,30 @@ fixtures captured by `capture_k8s_samples.py` and then faked.
   without `TRIAGE_KUBECONFIG` and never falls back to another credential.
   The identity is defined in `k8s/triage-reader-rbac.yaml`.
 Design brief: `UNIT2-DESIGN.md`.
-### Unit 3: MCP server
+### Unit 3: MCP server (in progress)
 
 Expose the Unit 1 and Unit 2 tools through an MCP server, so the tool
 contract is standard: named tools, typed inputs, structured results. The
 tools do not change; only the doorway does.
+
+Built so far: `mcp_server.py` with one fake tool, `ping`, to prove the
+plumbing, and tests that call the server in memory and over real stdio.
+Next: `get_health`, then the deploy, pod and log tools.
+
+Rules for every tool:
+- Read-only. Each tool declares `read_only_hint=True`, and a test checks it.
+  The hint is not enforcement. The credential and `run_kubectl` enforce it.
+- The description states the limits as well as the purpose, because the
+  model reads it. For example, `unknown` is an answer, a 403 on the webhook
+  root is not a health signal, and no app log lines is not proof of no
+  errors.
+- The server never runs a command of its own and never holds a credential
+  in a tool argument. The kubeconfig stays on the server side.
+- Unexpected arguments are ignored by the SDK, not rejected, so a tool
+  validates what it accepts.
+
+First dependency outside the standard library: `mcp`, pinned in
+`requirements.txt`. Units 1 and 2 still need nothing.
 
 ### Unit 4: agent loop
 
