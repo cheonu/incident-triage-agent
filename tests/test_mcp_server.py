@@ -51,7 +51,7 @@ class SurfaceTests(unittest.IsolatedAsyncioTestCase):
         # Update this list on purpose, with a reason, whenever a tool is added.
         async with connect() as client:
             names = sorted(await tools_by_name(client))
-        self.assertEqual(names, ["ping"])
+        self.assertEqual(names, ["get_health", "ping"])
 
     async def test_no_tool_name_suggests_a_write(self):
         banned = ("restart", "delete", "scale", "apply", "patch", "exec",

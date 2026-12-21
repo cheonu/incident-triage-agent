@@ -99,9 +99,16 @@ Expose the Unit 1 and Unit 2 tools through an MCP server, so the tool
 contract is standard: named tools, typed inputs, structured results. The
 tools do not change; only the doorway does.
 
-Built so far: `mcp_server.py` with one fake tool, `ping`, to prove the
-plumbing, and tests that call the server in memory and over real stdio.
-Next: `get_health`, then the deploy, pod and log tools.
+Built so far: `mcp_server.py`, built by `create_server(collect=...)` so
+tests inject a fake collector and never touch the network. Tools: `ping`
+(fake, proves the plumbing) and `get_health`, which wraps Unit 1. Tests call
+the server in memory and over real stdio.
+Next: the deploy, pod and log tools.
+
+Tools take a target identifier (`production`, `demo`), never a URL or host
+name. The identifier is a `Literal`, so the schema is an enum and the SDK
+rejects anything else before the tool runs. The URL comes from a fixed
+table, and tests check that table against Unit 1 and `live_collector`.
 
 Rules for every tool:
 - Read-only. Each tool declares `read_only_hint=True`, and a test checks it.
