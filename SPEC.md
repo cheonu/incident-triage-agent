@@ -1,6 +1,7 @@
 # Incident triage agent for CanAnswer: spec
 
-Status: Unit 1 built 2026-12-11. Units 2 to 5 are planned, not built.
+Status: Units 1 and 2 built. Unit 2 ran live on both hosts on 2026-12-21.
+Units 3 to 5 are planned, not built.
 
 ## Problem
 
@@ -37,7 +38,9 @@ here.
    approves that specific action first, and the approval is logged. No
    standing permission.
 4. Least privilege per tool. Each tool gets its own scoped credential that
-   can do only its job. Unit 1 needs no credential at all.
+   can do only its job. Unit 1 needs no credential. Unit 2 uses one
+   ServiceAccount, `triage-reader`, that can get and list pods, pod logs,
+   events and deployments in the two client namespaces and nothing else.
 5. No secrets in evidence. Collected fields are allowlisted, so internal
    paths and any future sensitive field stay out of evidence files.
 6. The webhook root is never a health signal. Health comes from /healthz
@@ -55,20 +58,41 @@ fields or the exact error, and derives a deterministic state: healthy,
 degraded, down, or unknown. Python standard library only. No credential,
 no model, no MCP.
 
-### Unit 2: log and deploy tools (next, design ready)
-
-Read-only tools for the questions health cannot answer: recent service
-logs, last deploy time and commit, service status. This is where the first
-credential appears, so it is also where scoping gets decided: a read-only
-identity that can view logs and nothing else. Output stays structured
-evidence in the same shape as Unit 1. Design brief:
-`UNIT2-DESIGN.md`, written 2026-12-11 from the live repo. Key finding:
-`pipeline/llm_brain.py` logs full caller utterances, so Unit 2 drops
-`caller:` and `assistant:` lines from evidence and counts them. Awaiting
-Che's call on the credential: dedicated read-only ServiceAccount
-(recommended), reuse of the admin kubeconfig (not recommended), or manual
-log export. No code touches the cluster until he picks.
-
+### Unit 2: log and deploy tools (built)
+Read-only readers for the questions health cannot answer. Each reader is a
+pure function over JSON or text that kubectl already fetched. Only
+`live_collector.py` touches the cluster, and it can only run `get` and
+`logs`. Python standard library only. 149 tests, all offline, using
+fixtures captured by `capture_k8s_samples.py` and then faked.
+- 2a, `log_reader.py`. Parses `kubectl logs --timestamps` lines in two
+  formats: the app's loguru lines and uvicorn access lines. Drops
+  `caller:` and `assistant:` lines (any case, with or without a
+  parenthesised qualifier) and every line it cannot parse, because a
+  traceback continuation can carry caller text. Masks phone-shaped digit
+  runs, Twilio SIDs and already-masked numbers in what it keeps. Healthy
+  probes (2xx access lines) are counted, not stored, with the first and
+  last time and the largest gap between them. Failed probes are kept with
+  method, path and status. Client addresses are never stored and query
+  strings are cut from paths. The cap of 100 applies to kept lines, so
+  probe noise cannot push real lines out. A byte cap is the backstop.
+  Every line read is accounted for in one of four places, and a test
+  checks that sum.
+- 2b, `k8s_reader.py`. `read_deployment` reports the desired image, the
+  revision as a number, generation against observed generation, replica
+  counts (omitted means 0) and conditions. `read_pods` reports phase,
+  ready, running image and image digest verbatim, restart count, state,
+  waiting reason, pod and container start times and ages, and the current
+  and last termination. Zero pods is a stated fact. Wrong input shape
+  raises ValueError. Missing fields inside a valid shape are evidence and
+  never raise.
+- 2c, `live_collector.py`. Per host: Deployment, then pods using the
+  Deployment's own selector (never a hard-coded label: `default` labels
+  pods `app=receptionist`, `client-demo` uses `app=receptionist-demo` and
+  `client=demo`), then the last hour of logs. One failed source is
+  recorded as an error and does not stop the others. It refuses to run
+  without `TRIAGE_KUBECONFIG` and never falls back to another credential.
+  The identity is defined in `k8s/triage-reader-rbac.yaml`.
+Design brief: `UNIT2-DESIGN.md`.
 ### Unit 3: MCP server
 
 Expose the Unit 1 and Unit 2 tools through an MCP server, so the tool
@@ -127,3 +151,40 @@ Measured in Unit 5, defined now so the build aims at them.
   runs and storage, which is not in this unit.
 - That cumulative counters mean trouble. sms.failed counts since boot, so
   Unit 1 records it and deliberately does not grade on it.
+## What Unit 2 proves
+Shown by the live run on 2026-12-21, both hosts, read-only identity.
+- Deployment and pod state for both hosts can be read without write access
+  or access to secrets. The identity was tested: it is refused secrets,
+  exec, delete, and any other namespace.
+- An hour of logs is reduced to evidence with no caller text, phone
+  number, SID or client address in the file. 612 health probes per host
+  were counted, none were unparseable, and the largest gap between probes
+  was about 10 seconds.
+- Every line read is accounted for.
+## What Unit 2 does not prove
+- That the app log path works end to end. The last hour held no app log
+  lines on either host. That is consistent with a quiet hour and with a
+  service that stopped logging, so "no app log activity" must never be
+  reported as "no errors". One real loguru line was seen earlier and
+  parsed. A real ERROR line and a real `caller:` line have not been seen
+  live. Tests cover both with fake lines.
+- That the filter on conversation text is complete. It matches message
+  prefixes, so another logger that prints caller speech under a different
+  prefix would be kept, and masking covers only phone-shaped digit runs,
+  SIDs and masked numbers, not names or addresses. A person reads a
+  sample of kept lines before this is trusted unattended.
+- Anything about cause. Unit 2 hands Unit 4 better evidence. It grades
+  nothing.
+## Known limits and open decisions
+- `kubectl logs deployment/...` reads one pod. During a rollout the other
+  pod's logs are not seen.
+- Dropping unparseable lines also drops traceback detail. Revisit only if
+  a real incident shows it is needed.
+- Probe noise comes from the app logging every `/healthz` request.
+  Stopping that in the app would help but is a change to the live
+  service, so it is not part of this unit.
+- `RECEPTIONIST_DUMP_AUDIO=/data/debug` is set on the live prod pod. Not
+  verified whether the running image reads it. Check with
+  `git grep DUMP_AUDIO a5cc93b` in the CanAnswer repo.
+- The grading rules for pods and logs (CrashLoopBackOff, climbing
+  restarts, failed probes) are not written. They belong with Unit 4.

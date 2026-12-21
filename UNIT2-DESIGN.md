@@ -1,7 +1,10 @@
 # Incident triage agent, Unit 2: log and deploy tools (design brief)
 
-Status: design ready 2026-12-11. No code written yet. Nothing in this
-unit touches the cluster until Che picks the credential in section 5.
+Status: built and run live on both hosts, 2026-12-21. This file is the
+original design, kept so the reasoning stays visible. Where the build
+differs from it, section 9 says so and the code wins. Nothing in the
+cluster was changed: the only write was the one-time apply of the
+RBAC file, which also created the token Secret.
 
 ## 1. What Unit 2 answers that Unit 1 cannot
 
@@ -174,13 +177,62 @@ starts, following the same pattern as Unit 1.
 - It does not cover the watchdog VM or UptimeRobot. Those watch from
   outside; Unit 2 watches from inside the cluster.
 
-## 8. Gap for Che to fill in
+## 8. Gap for Che to fill in (resolved)
 
-The two namespace names for the live instances (cananswer.ca and
-demo.cananswer.ca). `rollout.sh` defaults to `default` and `onboard.sh`
-creates whatever namespace it is given, so the files do not settle the
-names. When Che picks the credential option, he confirms the two names
-with it.
+The two namespace names are `default` for cananswer.ca and `client-demo`
+for demo.cananswer.ca. The credential is option 1, a dedicated read-only
+ServiceAccount, with a long-lived token held in a kubeconfig outside the
+repo.
+
+## 9. What changed between the design and the build
+
+Found by building against fixtures and then against the live cluster.
+
+- **Pods are found by the Deployment's own selector, not
+  `app=receptionist`.** The demo namespace labels its pods
+  `app=receptionist-demo` and `client=demo`. The label in section 2
+  returned zero pods there, which would read as "demo is down". The
+  collector now takes the selector from the Deployment and skips pods,
+  with an error, if it has none.
+- **The revision comes from the Deployment annotation, not
+  `kubectl rollout history`.** That command needs ReplicaSet access the
+  identity does not have. The `last-applied-configuration` annotation is
+  never used: it was stale on the live Deployment (it named image `:dev`).
+- **Tool B reports both images.** `desired_image` from the Deployment
+  template, `running_image` and `image_id` from the pod, copied verbatim.
+  The tag names a commit and the digest proves what ran.
+- **Tool C reports container age as well as pod age.** On demo the pod is
+  older than its container by about two days, because the container
+  restarted. Restart count, current state, waiting reason (for example
+  CrashLoopBackOff) and the last termination are included. A terminating
+  pod is visible through its deletion time.
+- **The redaction rule grew.** The `caller (interim, unconfirmed):` line in
+  `llm_brain.py` starts with `caller (`, not `caller:`, so prefixes include
+  both forms. Parsing happens first and the rule is applied to the
+  message, because the prefix sits after the loguru header. Any line that
+  cannot be parsed is dropped and counted, never kept, because a traceback
+  continuation can carry caller text. Masking also covers Twilio SIDs and
+  already-masked numbers, and hides the last four digits too.
+- **The live logs are mostly health probes.** About ten `/healthz` access
+  lines a minute fill any short tail, so the first live run kept 1 line of
+  100. Access lines are now a recognised format: client address never
+  stored, query string cut, status an integer. Healthy probes are counted
+  with first, last and largest gap. Failed probes are kept. The log window
+  is the last hour, with a ceiling of 5,000 lines, and the cap of 100
+  applies to kept lines.
+- **Dropped lines carry `{reason, timestamp}` only.** No call ID was
+  added: the `caller:` lines do not carry one, getting one means changing
+  the live app, and a Twilio SID is a lookup key to the call record.
+  Revisit if an incident shows the need.
+- **The conversation filter is a blocklist on message prefixes.** An
+  allowlist of source modules was rejected: `llm_brain`, `mouth` and the
+  third-party modules log both conversation and errors triage needs. The
+  known gap is another logger printing caller text under a different
+  prefix. A person reads a sample of kept lines before trusting it
+  unattended.
+- **The last live hour held no app log lines at all** on either host. That
+  is consistent with a quiet hour and with a service that stopped logging,
+  so absence of lines must not be reported as absence of errors.
 
 ## Check question
 
@@ -191,7 +243,6 @@ itself, and a count of one dropped line.)
 
 ## One sentence summary
 
-Unit 2 adds logs, deploy identity, and pod status to the evidence Unit 1
-already collects, with caller speech redacted out, and it waits on one
-decision: a dedicated read-only log identity, the admin kubeconfig, or
-manual export.
+Unit 2 adds deploy identity, pod status and an hour of logs to the evidence
+Unit 1 collects, through a read-only identity, with caller speech removed
+and every line read accounted for.
