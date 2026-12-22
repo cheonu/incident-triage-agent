@@ -9,7 +9,8 @@ from k8s_reader import read_deployment  # noqa: E402
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures"
 NOW = "2026-12-16T16:00:00Z"
-KEYS = {"collected_at", "name", "namespace", "desired_image", "revision",
+KEYS = {"collected_at", "container_name", "name", "namespace",
+        "desired_image", "revision",
         "generation", "observed_generation", "replicas_wanted",
         "replicas_current", "replicas_updated", "replicas_ready",
         "replicas_available", "replicas_unavailable", "selector",
@@ -20,14 +21,16 @@ def load(env):
     return json.loads((FIXTURES / env / "deployment.json").read_text())
 
 
-def run(deployment):
-    return read_deployment(deployment, collected_at=NOW)
+def run(deployment, container_name="receptionist"):
+    return read_deployment(deployment, collected_at=NOW,
+                           container_name=container_name)
 
 
 class ReadDeploymentFixtureTests(unittest.TestCase):
     def test_prod_fixture(self):
         self.assertEqual(run(load("prod")), {
             "collected_at": NOW,
+            "container_name": "receptionist",
             "name": "receptionist",
             "namespace": "ns-prod",
             "desired_image": "ghcr.io/cheonu/smb-ai-receptionist:a5cc93b",
@@ -182,6 +185,37 @@ class ReadDeploymentShapeTests(unittest.TestCase):
             run(bad)
         self.assertNotIn("hunter2", str(ctx.exception))
         self.assertIn("Deployment", str(ctx.exception))
+
+
+class ContainerNameTests(unittest.TestCase):
+    """The container comes from config and is passed in. Nothing guesses."""
+
+    def setUp(self):
+        self.d = copy.deepcopy(load("prod"))
+        self.d["spec"]["template"]["spec"]["containers"] = [
+            {"name": "sidecar", "image": "busybox:1"},
+            {"name": "api", "image": "ghcr.io/example/api:abc1234"}]
+
+    def test_api_container_beside_a_sidecar(self):
+        r = run(self.d, container_name="api")
+        self.assertEqual(r["container_name"], "api")
+        self.assertEqual(r["desired_image"], "ghcr.io/example/api:abc1234")
+        self.assertNotIn("busybox", json.dumps(r))
+
+    def test_the_name_given_is_the_only_one_used(self):
+        r = run(self.d, container_name="receptionist")
+        self.assertEqual(r["container_name"], "receptionist")
+        self.assertIsNone(r["desired_image"])
+        self.assertNotIn("busybox", json.dumps(r))
+        self.assertNotIn("example/api", json.dumps(r))
+
+    def test_container_name_is_required(self):
+        with self.assertRaises(TypeError):
+            read_deployment(load("prod"), collected_at=NOW)
+
+    def test_no_module_level_container_constant(self):
+        import k8s_reader
+        self.assertFalse(hasattr(k8s_reader, "CONTAINER_NAME"))
 
 
 if __name__ == "__main__":

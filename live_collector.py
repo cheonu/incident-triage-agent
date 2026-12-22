@@ -24,8 +24,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
-from k8s_reader import CONTAINER_NAME, read_deployment, read_pods
+from k8s_reader import read_deployment, read_pods
 from log_reader import read_logs
+from targets import TARGETS as TARGET_CONFIGS
 
 # Host to namespace. A dict because a host arrives and we look it up.
 TARGETS = {
@@ -81,7 +82,7 @@ def run_kubectl(args: list[str], *, kubeconfig: str, timeout: float = 20.0,
     return result.stdout
 
 
-def collect_host(host: str, namespace: str, *,
+def collect_host(host: str, namespace: str, *, container_name: str,
                  kubectl: Callable[[list[str]], str],
                  clock: Callable[[], str]) -> dict[str, Any]:
     """Collect deployment, pods and logs for one host. Never raises.
@@ -111,7 +112,8 @@ def collect_host(host: str, namespace: str, *,
         text = kubectl(["-n", namespace, "get", "deployment/receptionist",
                         "-o", "json"])
         record["deployment"] = read_deployment(json.loads(text),
-                                               collected_at=clock())
+                                               collected_at=clock(),
+                                               container_name=container_name)
     except KubectlError as exc:
         errors.append({"source": "deployment", "type": exc.kind,
                        "message": exc.message})
@@ -132,7 +134,8 @@ def collect_host(host: str, namespace: str, *,
         try:
             text = kubectl(["-n", namespace, "get", "pods", "-l",
                             label_string, "-o", "json"])
-            record["pods"] = read_pods(json.loads(text), collected_at=clock())
+            record["pods"] = read_pods(json.loads(text), collected_at=clock(),
+                                       container_name=container_name)
         except KubectlError as exc:
             errors.append({"source": "pods", "type": exc.kind,
                            "message": exc.message})
@@ -144,7 +147,7 @@ def collect_host(host: str, namespace: str, *,
     # 3. logs
     try:
         text = kubectl(["-n", namespace, "logs", "deployment/receptionist",
-                        "-c", CONTAINER_NAME, f"--since={LOG_SINCE}",
+                        "-c", container_name, f"--since={LOG_SINCE}",
                         f"--tail={LOG_CEILING}", "--timestamps"])
         record["logs"] = read_logs(text.splitlines(), collected_at=clock())
     except KubectlError as exc:
@@ -159,7 +162,10 @@ def collect_host(host: str, namespace: str, *,
 def run(hosts: list[str], *, kubectl: Callable[[list[str]], str],
         clock: Callable[[], str]) -> dict[str, Any]:
     """Collect every host, in order, into one document."""
-    results = [collect_host(host, TARGETS[host], kubectl=kubectl, clock=clock)
+    containers = {c.host: c.container_name for c in TARGET_CONFIGS.values()}
+    results = [collect_host(host, TARGETS[host],
+                            container_name=containers[host],
+                            kubectl=kubectl, clock=clock)
                for host in hosts]
     return {"schema_version": 1, "collected_at": clock(), "results": results}
 

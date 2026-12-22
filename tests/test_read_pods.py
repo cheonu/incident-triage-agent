@@ -24,8 +24,8 @@ def load(env):
     return json.loads((FIXTURES / env / "pods.json").read_text())
 
 
-def run(pods):
-    return read_pods(pods, collected_at=NOW)
+def run(pods, container_name="receptionist"):
+    return read_pods(pods, collected_at=NOW, container_name=container_name)
 
 
 def status_of(pods):
@@ -57,6 +57,7 @@ class ReadPodsFixtureTests(unittest.TestCase):
     def test_prod_fixture(self):
         self.assertEqual(run(load("prod")), {
             "collected_at": NOW,
+            "container_name": "receptionist",
             "pod_count": 1,
             "pods": [{
                 "name": "receptionist-5c8d7f9b4d-x7k2q",
@@ -98,7 +99,8 @@ class ReadPodsEvidenceTests(unittest.TestCase):
 
     def test_zero_pods_is_a_stated_fact(self):
         self.assertEqual(run({"kind": "List", "items": []}),
-                         {"collected_at": NOW, "pod_count": 0, "pods": []})
+                         {"collected_at": NOW, "container_name": "receptionist",
+                          "pod_count": 0, "pods": []})
 
     def test_crashloop_waiting_reason(self):
         s = status_of(self.p)
@@ -179,7 +181,8 @@ class ReadPodsEvidenceTests(unittest.TestCase):
 
     def test_shape_and_json(self):
         r = run(load("demo"))
-        self.assertEqual(set(r), {"collected_at", "pod_count", "pods"})
+        self.assertEqual(set(r), {"collected_at", "container_name",
+                                  "pod_count", "pods"})
         self.assertEqual(set(r["pods"][0]), POD_KEYS)
         json.dumps(r)
 
@@ -213,6 +216,43 @@ class ReadPodsShapeTests(unittest.TestCase):
         with self.assertRaises(ValueError) as ctx:
             run(bad)
         self.assertNotIn("hunter2", str(ctx.exception))
+
+
+class ContainerNameTests(unittest.TestCase):
+    """The container comes from config and is passed in. Nothing guesses."""
+
+    def setUp(self):
+        self.p = copy.deepcopy(load("prod"))
+        self.p["items"][0]["status"]["containerStatuses"] = [
+            {"name": "sidecar", "ready": False, "restartCount": 40,
+             "image": "busybox:1", "imageID": "sha256:" + "c" * 64,
+             "state": {"waiting": {"reason": "CrashLoopBackOff"}}},
+            {"name": "api", "ready": True, "restartCount": 2,
+             "image": "ghcr.io/example/api:abc1234",
+             "imageID": "sha256:" + "d" * 64,
+             "state": {"running": {"startedAt": "2026-12-16T15:00:00Z"}}}]
+
+    def test_api_container_beside_a_sidecar(self):
+        r = run(self.p, container_name="api")
+        pod = r["pods"][0]
+        self.assertEqual(r["container_name"], "api")
+        self.assertEqual((pod["restart_count"], pod["container_ready"],
+                          pod["state"], pod["running_image"]),
+                         (2, True, "running", "ghcr.io/example/api:abc1234"))
+        dumped = json.dumps(r)
+        for sidecar_value in ("busybox", "CrashLoopBackOff", "c" * 64):
+            self.assertNotIn(sidecar_value, dumped)
+
+    def test_the_name_given_is_the_only_one_used(self):
+        r = run(self.p, container_name="receptionist")
+        pod = r["pods"][0]
+        for key in CONTAINER_KEYS:
+            self.assertIsNone(pod[key], key)
+        self.assertNotIn("busybox", json.dumps(r))
+
+    def test_container_name_is_required(self):
+        with self.assertRaises(TypeError):
+            read_pods(load("prod"), collected_at=NOW)
 
 
 if __name__ == "__main__":

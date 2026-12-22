@@ -32,9 +32,9 @@ def pods_args(ns, selector):
     return ["-n", ns, "get", "pods", "-l", selector, "-o", "json"]
 
 
-def logs_args(ns):
+def logs_args(ns, container="receptionist"):
     return ["-n", ns, "logs", "deployment/receptionist", "-c",
-            "receptionist", "--since=1h", "--tail=5000", "--timestamps"]
+            container, "--since=1h", "--tail=5000", "--timestamps"]
 
 
 class FakeKubectl:
@@ -72,7 +72,8 @@ class Clock:
 
 def prod(overrides=None):
     fake = FakeKubectl("prod", "default", "app=receptionist", overrides)
-    return collect_host("cananswer.ca", "default", kubectl=fake,
+    return collect_host("cananswer.ca", "default",
+                        container_name="receptionist", kubectl=fake,
                         clock=Clock()), fake
 
 
@@ -103,7 +104,8 @@ class CollectHostHappyPathTests(unittest.TestCase):
     def test_demo_uses_deployment_selector(self):
         selector = "app=receptionist-demo,client=demo"
         fake = FakeKubectl("demo", "client-demo", selector)
-        r = collect_host("demo.cananswer.ca", "client-demo", kubectl=fake,
+        r = collect_host("demo.cananswer.ca", "client-demo",
+                         container_name="receptionist", kubectl=fake,
                          clock=Clock())
         self.assertEqual(fake.calls[1], pods_args("client-demo", selector))
         self.assertEqual(r["pods"]["pods"][0]["restart_count"], 1)
@@ -120,12 +122,44 @@ class CollectHostHappyPathTests(unittest.TestCase):
         raw = json.loads((FIXTURES / "prod" / "deployment.json").read_text())
         self.assertEqual(r["deployment"],
                          read_deployment(raw,
-                                         collected_at="2026-12-16T16:00:01Z"))
+                                         collected_at="2026-12-16T16:00:01Z",
+                                         container_name="receptionist"))
 
     def test_caller_text_never_in_record(self):
         dumped = json.dumps(prod()[0])
         for secret in ("John", "519-555", "5195550148"):
             self.assertNotIn(secret, dumped)
+
+
+class ContainerNameWiringTests(unittest.TestCase):
+    def test_container_name_reaches_logs_and_both_readers(self):
+        fake = FakeKubectl("prod", "default", "app=receptionist",
+                           {tuple(logs_args("default", "api")): LOG_TEXT})
+        r = collect_host("cananswer.ca", "default", container_name="api",
+                         kubectl=fake, clock=Clock())
+        self.assertEqual(fake.calls[2], logs_args("default", "api"))
+        self.assertEqual(r["deployment"]["container_name"], "api")
+        self.assertEqual(r["pods"]["container_name"], "api")
+
+    def test_run_takes_container_names_from_target_config(self):
+        import targets
+        by_host = {c.host: c.container_name for c in targets.TARGETS.values()}
+        seen = []
+        real = live_collector.collect_host
+
+        def spy(host, namespace, *, container_name, kubectl, clock):
+            seen.append((host, container_name))
+            return real(host, namespace, container_name=container_name,
+                        kubectl=kubectl, clock=clock)
+
+        fake = FakeKubectl("prod", "default", "app=receptionist")
+        original = live_collector.collect_host
+        live_collector.collect_host = spy
+        try:
+            live_collector.run(["cananswer.ca"], kubectl=fake, clock=Clock())
+        finally:
+            live_collector.collect_host = original
+        self.assertEqual(seen, [("cananswer.ca", by_host["cananswer.ca"])])
 
 
 class CollectHostFailureTests(unittest.TestCase):

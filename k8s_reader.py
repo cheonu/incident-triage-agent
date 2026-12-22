@@ -16,9 +16,6 @@ from __future__ import annotations
 from typing import Any
 from datetime import datetime
 
-# The manifest names the container receptionist for every client.
-CONTAINER_NAME = "receptionist"
-
 DEPLOYMENT_COUNT_FIELDS = (
     ("replicas_current", "replicas"),
     ("replicas_updated", "updatedReplicas"),
@@ -30,14 +27,14 @@ DEPLOYMENT_COUNT_FIELDS = (
 def by_name(record):
   return record["name"] or ""
 
-def pod_record(item, collected_at):
+def pod_record(item, collected_at, container_name):
   metadata = item.get("metadata", {})
   status = item.get("status", {})
   pod_started_at = status.get("startTime")
   
   container = {}
   for candidate in status.get("containerStatuses", []):
-    if candidate.get("name") == CONTAINER_NAME:
+    if candidate.get("name") == container_name:
       container = candidate
       break
   
@@ -81,12 +78,12 @@ def termination(block):
     }
 
 
-def read_deployment(deployment: Any, *, collected_at: str) -> dict[str, Any]:
+def read_deployment(deployment: Any, *, collected_at: str, container_name: str) -> dict[str, Any]:
     """Turn one Deployment JSON object into an evidence record.
 
     Record keys, always all present:
       collected_at, name, namespace,
-      desired_image          template container named CONTAINER_NAME, or None
+      desired_image          template container named container_name, or None
       revision               int from the revision annotation, or None
       generation             metadata.generation, or None
       observed_generation    status.observedGeneration, or None
@@ -107,7 +104,7 @@ def read_deployment(deployment: Any, *, collected_at: str) -> dict[str, Any]:
 
     desired_image = None
     for container in template_containers:
-      if container.get("name") == CONTAINER_NAME:
+      if container.get("name") == container_name:
         desired_image = container.get("image")
         break
     
@@ -142,6 +139,7 @@ def read_deployment(deployment: Any, *, collected_at: str) -> dict[str, Any]:
         "replicas_wanted": spec.get("replicas"),
         "selector": spec.get("selector", {}).get("matchLabels"),
         "conditions": conditions,
+        "container_name": container_name,
     }
     record.update(counts)
     return record
@@ -164,7 +162,7 @@ def age_seconds(timestamp: Any, now: str) -> float | None:
       return None
     return(end - start).total_seconds()
 
-def read_pods(pods: Any, *, collected_at: str) -> dict[str, Any]:
+def read_pods(pods: Any, *, collected_at: str, container_name: str) -> dict[str, Any]:
     """Turn a `kubectl get pods -o json` List into an evidence envelope.
 
     Envelope: {collected_at, pod_count, pods}, pods sorted by name.
@@ -176,7 +174,7 @@ def read_pods(pods: Any, *, collected_at: str) -> dict[str, Any]:
       deletion_timestamp     set while the pod is terminating, else None
       pod_started_at         status.startTime, or None
       pod_age_seconds        from pod_started_at, or None
-      Container fields, from the container named CONTAINER_NAME. If it is
+      Container fields, from the container named container_name. If it is
       absent, every one of these is None:
       container_ready        containerStatuses[].ready
       running_image, image_id   verbatim
@@ -204,10 +202,11 @@ def read_pods(pods: Any, *, collected_at: str) -> dict[str, Any]:
 
     records = []
     for item in items:
-      records.append(pod_record(item, collected_at))
+      records.append(pod_record(item, collected_at,container_name))
     records = sorted(records, key=by_name)
     return{
       "collected_at": collected_at,
+      "container_name": container_name,
       "pod_count": len(records),
       "pods": records,
     }
