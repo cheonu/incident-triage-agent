@@ -162,6 +162,66 @@ class ContainerNameWiringTests(unittest.TestCase):
         self.assertEqual(seen, [("cananswer.ca", by_host["cananswer.ca"])])
 
 
+class FetchFunctionTests(unittest.TestCase):
+    """Each source can be fetched alone. The MCP tools call these directly."""
+
+    common = {"namespace": "default", "container_name": "receptionist",
+              "clock": Clock()}
+
+    def fake(self, overrides=None):
+        return FakeKubectl("prod", "default", "app=receptionist", overrides)
+
+    def test_each_returns_result_and_error_only(self):
+        fake = self.fake()
+        for step in (
+                live_collector.fetch_deployment(workload="receptionist",
+                                                kubectl=fake, **self.common),
+                live_collector.fetch_pods(selector="app=receptionist",
+                                          kubectl=fake, **self.common),
+                live_collector.fetch_logs(workload="receptionist",
+                                          kubectl=fake, **self.common)):
+            self.assertEqual(set(step), {"result", "error"})
+            self.assertIsNotNone(step["result"])
+            self.assertIsNone(step["error"])
+
+    def test_pods_alone_with_no_selector_runs_nothing(self):
+        fake = self.fake()
+        step = live_collector.fetch_pods(selector=None, kubectl=fake,
+                                         **self.common)
+        self.assertEqual(fake.calls, [])
+        self.assertIsNone(step["result"])
+        self.assertEqual(step["error"]["type"], "skipped")
+
+    def test_logs_failure_alone(self):
+        fake = self.fake({tuple(logs_args("default")):
+                          KubectlError("timeout", "slow")})
+        step = live_collector.fetch_logs(workload="receptionist", kubectl=fake,
+                                         **self.common)
+        self.assertEqual(step, {"result": None, "error": {
+            "source": "logs", "type": "timeout", "message": "slow"}})
+
+    def test_workload_reaches_the_command(self):
+        calls = []
+
+        def kubectl(args):
+            calls.append(args)
+            raise KubectlError("kubectl_error", "not found")
+
+        live_collector.fetch_deployment(workload="api", kubectl=kubectl,
+                                        **self.common)
+        live_collector.fetch_logs(workload="api", kubectl=kubectl,
+                                  **self.common)
+        self.assertEqual([c[3] for c in calls],
+                         ["deployment/api", "deployment/api"])
+
+    def test_selector_string(self):
+        self.assertIsNone(live_collector.selector_string(None))
+        self.assertIsNone(live_collector.selector_string({"selector": None}))
+        self.assertEqual(live_collector.selector_string(
+            {"selector": {"client": "demo", "app": "receptionist-demo"}}),
+            "app=receptionist-demo,client=demo")
+
+
 class CollectHostFailureTests(unittest.TestCase):
     def test_deployment_fails_pods_skipped_logs_still_run(self):
         r, fake = prod({tuple(deploy_args("default")):

@@ -81,10 +81,87 @@ def run_kubectl(args: list[str], *, kubeconfig: str, timeout: float = 20.0,
                            stderr or f"kubectl exited with {exc.returncode}")
     return result.stdout
 
+def selector_string(deployment: dict[str, Any] | None) -> str | None:
+    """The Deployment's own pod selector as a kubectl -l string, or None.
+
+    Keys are sorted so the same selector always gives the same command.
+    """
+    labels = deployment["selector"] if deployment else None
+    if not labels:
+        return None
+    return ",".join(f"{k}={v}" for k, v in sorted(labels.items()))
+
+
+def fetch_deployment(*, namespace: str, workload: str, container_name: str,
+                     kubectl: Callable[[list[str]], str],
+                     clock: Callable[[], str]) -> dict[str, Any]:
+    """Fetch and read one Deployment. Returns {result, error}. Never raises."""
+    try:
+        text = kubectl(["-n", namespace, "get", f"deployment/{workload}",
+                        "-o", "json"])
+        record = read_deployment(json.loads(text), collected_at=clock(),
+                                 container_name=container_name)
+        return {"result": record, "error": None}
+    except KubectlError as exc:
+        return {"result": None, "error": {"source": "deployment",
+                                          "type": exc.kind,
+                                          "message": exc.message}}
+    except ValueError:
+        return {"result": None, "error": {
+            "source": "deployment", "type": "invalid_response",
+            "message": "kubectl output could not be read as a Deployment"}}
+
+
+def fetch_pods(*, namespace: str, selector: str | None, container_name: str,
+               kubectl: Callable[[list[str]], str],
+               clock: Callable[[], str]) -> dict[str, Any]:
+    """Fetch and read the pods a selector names. Returns {result, error}.
+
+    No selector means no kubectl call: the result is a "skipped" error, never
+    a guessed label and never zero pods.
+    """
+    if not selector:
+        return {"result": None, "error": {
+            "source": "pods", "type": "skipped",
+            "message": "no selector from the Deployment"}}
+    try:
+        text = kubectl(["-n", namespace, "get", "pods", "-l", selector,
+                        "-o", "json"])
+        record = read_pods(json.loads(text), collected_at=clock(),
+                           container_name=container_name)
+        return {"result": record, "error": None}
+    except KubectlError as exc:
+        return {"result": None, "error": {"source": "pods", "type": exc.kind,
+                                          "message": exc.message}}
+    except ValueError:
+        return {"result": None, "error": {
+            "source": "pods", "type": "invalid_response",
+            "message": "kubectl output could not be read as a pod List"}}
+
+
+def fetch_logs(*, namespace: str, workload: str, container_name: str,
+               kubectl: Callable[[list[str]], str],
+               clock: Callable[[], str]) -> dict[str, Any]:
+    """Fetch and read the last hour of logs. Returns {result, error}."""
+    try:
+        text = kubectl(["-n", namespace, "logs", f"deployment/{workload}",
+                        "-c", container_name, f"--since={LOG_SINCE}",
+                        f"--tail={LOG_CEILING}", "--timestamps"])
+        record = read_logs(text.splitlines(), collected_at=clock())
+        return {"result": record, "error": None}
+    except KubectlError as exc:
+        return {"result": None, "error": {"source": "logs", "type": exc.kind,
+                                          "message": exc.message}}
+    except ValueError:
+        return {"result": None, "error": {
+            "source": "logs", "type": "invalid_response",
+            "message": "kubectl log output could not be read"}}
+
 
 def collect_host(host: str, namespace: str, *, container_name: str,
                  kubectl: Callable[[list[str]], str],
-                 clock: Callable[[], str]) -> dict[str, Any]:
+                 clock: Callable[[], str],
+                 workload: str = "receptionist") -> dict[str, Any]:
     """Collect deployment, pods and logs for one host. Never raises.
 
     kubectl(args) returns stdout or raises KubectlError. clock() returns
@@ -101,62 +178,20 @@ def collect_host(host: str, namespace: str, *, container_name: str,
     type "skipped". It is never fetched with a guessed label.
     Error types: kubectl_error, timeout, kubectl_missing (from KubectlError),
     invalid_response (bad JSON, or a reader's ValueError), skipped.
+
+    The workload default is temporary. Step 3b takes it from target config.
     """
-    errors = []
-    record = {"host": host, "namespace": namespace,
-              "deployment": None, "pods": None, "logs": None,
-              "errors": errors}
-
-    # 1. deployment
-    try:
-        text = kubectl(["-n", namespace, "get", "deployment/receptionist",
-                        "-o", "json"])
-        record["deployment"] = read_deployment(json.loads(text),
-                                               collected_at=clock(),
-                                               container_name=container_name)
-    except KubectlError as exc:
-        errors.append({"source": "deployment", "type": exc.kind,
-                       "message": exc.message})
-    except ValueError:
-        errors.append({"source": "deployment", "type": "invalid_response",
-                       "message": "kubectl output could not be read as a "
-                                  "Deployment"})
-
-    # 2. pods, only with the Deployment's own selector
-    deployment = record["deployment"]
-    selector = deployment["selector"] if deployment else None
-    if not selector:
-        errors.append({"source": "pods", "type": "skipped",
-                       "message": "no selector from the Deployment"})
-    else:
-        label_string = ",".join(f"{k}={v}"
-                                for k, v in sorted(selector.items()))
-        try:
-            text = kubectl(["-n", namespace, "get", "pods", "-l",
-                            label_string, "-o", "json"])
-            record["pods"] = read_pods(json.loads(text), collected_at=clock(),
-                                       container_name=container_name)
-        except KubectlError as exc:
-            errors.append({"source": "pods", "type": exc.kind,
-                           "message": exc.message})
-        except ValueError:
-            errors.append({"source": "pods", "type": "invalid_response",
-                           "message": "kubectl output could not be read as a "
-                                      "pod List"})
-
-    # 3. logs
-    try:
-        text = kubectl(["-n", namespace, "logs", "deployment/receptionist",
-                        "-c", container_name, f"--since={LOG_SINCE}",
-                        f"--tail={LOG_CEILING}", "--timestamps"])
-        record["logs"] = read_logs(text.splitlines(), collected_at=clock())
-    except KubectlError as exc:
-        errors.append({"source": "logs", "type": exc.kind,
-                       "message": exc.message})
-    except ValueError:
-        errors.append({"source": "logs", "type": "invalid_response",
-                       "message": "kubectl log output could not be read"})
-    return record
+    common = {"namespace": namespace, "container_name": container_name,
+              "kubectl": kubectl, "clock": clock}
+    deployment = fetch_deployment(workload=workload, **common)
+    pods = fetch_pods(selector=selector_string(deployment["result"]), **common)
+    logs = fetch_logs(workload=workload, **common)
+    steps = (deployment, pods, logs)
+    return {"host": host, "namespace": namespace,
+            "deployment": deployment["result"],
+            "pods": pods["result"],
+            "logs": logs["result"],
+            "errors": [step["error"] for step in steps if step["error"]]}
 
 
 def run(hosts: list[str], *, kubectl: Callable[[list[str]], str],
