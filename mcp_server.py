@@ -24,8 +24,6 @@ from mcp.types import ToolAnnotations
 
 from collector import assess, collect as collect_health
 
-# Identifier to health URL. The Literal below must list the same names, and a
-# test checks that the two, DEFAULT_TARGETS and live_collector.TARGETS agree.
 HEALTH_URLS = {
     "production": "https://cananswer.ca/healthz",
     "demo": "https://demo.cananswer.ca/healthz",

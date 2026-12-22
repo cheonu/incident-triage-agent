@@ -164,8 +164,9 @@ class ConfigAgreementTests(unittest.TestCase):
         self.assertEqual(sorted(HEALTH_URLS.values()), sorted(DEFAULT_TARGETS))
 
     def test_hosts_match_live_collector_targets(self):
-        hosts = sorted(urlparse(u).hostname for u in HEALTH_URLS.values())
-        self.assertEqual(hosts, sorted(live_collector.TARGETS))
+        import targets
+        self.assertEqual(HEALTH_URLS, {i: c.health_url
+                                       for i, c in targets.TARGETS.items()})
 
     def test_all_urls_are_https_healthz(self):
         for url in HEALTH_URLS.values():

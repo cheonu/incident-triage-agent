@@ -26,13 +26,7 @@ from typing import Any, Callable
 
 from k8s_reader import read_deployment, read_pods
 from log_reader import read_logs
-from targets import TARGETS as TARGET_CONFIGS
-
-# Host to namespace. A dict because a host arrives and we look it up.
-TARGETS = {
-    "cananswer.ca": "default",
-    "demo.cananswer.ca": "client-demo",
-}
+from targets import TARGETS, TargetConfig
 KUBECONFIG_ENV = "TRIAGE_KUBECONFIG"
 ALLOWED_VERBS = ("get", "logs")
 ERROR_CAP = 500
@@ -158,16 +152,18 @@ def fetch_logs(*, namespace: str, workload: str, container_name: str,
             "message": "kubectl log output could not be read"}}
 
 
-def collect_host(host: str, namespace: str, *, container_name: str,
-                 kubectl: Callable[[list[str]], str],
-                 clock: Callable[[], str],
-                 workload: str = "receptionist") -> dict[str, Any]:
-    """Collect deployment, pods and logs for one host. Never raises.
+def collect_target(config: TargetConfig, *,
+                   kubectl: Callable[[list[str]], str],
+                   clock: Callable[[], str]) -> dict[str, Any]:
+    """Collect deployment, pods and logs for one target. Never raises.
+
+    Every value used to reach the cluster comes from config: namespace,
+    workload and container name. Nothing has a default.
 
     kubectl(args) returns stdout or raises KubectlError. clock() returns
     a UTC "Z" timestamp, called right after each source is fetched.
 
-    Record: {host, namespace, deployment, pods, logs, errors}
+    Record: {target, host, namespace, deployment, pods, logs, errors}
       deployment  read_deployment record, or None
       pods        read_pods envelope, or None
       logs        read_logs record, or None
@@ -178,38 +174,36 @@ def collect_host(host: str, namespace: str, *, container_name: str,
     type "skipped". It is never fetched with a guessed label.
     Error types: kubectl_error, timeout, kubectl_missing (from KubectlError),
     invalid_response (bad JSON, or a reader's ValueError), skipped.
-
-    The workload default is temporary. Step 3b takes it from target config.
     """
-    common = {"namespace": namespace, "container_name": container_name,
-              "kubectl": kubectl, "clock": clock}
-    deployment = fetch_deployment(workload=workload, **common)
+    common = {"namespace":config.namespace,"container_name":config.container_name, "kubectl": kubectl, "clock": clock}
+    deployment = fetch_deployment(workload=config.workload, **common)
     pods = fetch_pods(selector=selector_string(deployment["result"]), **common)
-    logs = fetch_logs(workload=workload, **common)
+    logs = fetch_logs(workload=config.workload, **common)
     steps = (deployment, pods, logs)
-    return {"host": host, "namespace": namespace,
+    return {"target": config.identifier, "host": config.host,
+            "namespace": config.namespace,
             "deployment": deployment["result"],
             "pods": pods["result"],
             "logs": logs["result"],
             "errors": [step["error"] for step in steps if step["error"]]}
 
-
-def run(hosts: list[str], *, kubectl: Callable[[list[str]], str],
+def run(identifiers: list[str], *, kubectl: Callable[[list[str]], str],
         clock: Callable[[], str]) -> dict[str, Any]:
-    """Collect every host, in order, into one document."""
-    containers = {c.host: c.container_name for c in TARGET_CONFIGS.values()}
-    results = [collect_host(host, TARGETS[host],
-                            container_name=containers[host],
-                            kubectl=kubectl, clock=clock)
-               for host in hosts]
+    """Collect every target, in order, into one document.
+
+    An identifier not in TARGETS raises KeyError before anything is fetched.
+    """
+    configs = [TARGETS[identifier] for identifier in identifiers]
+    results = [collect_target(config, kubectl=kubectl, clock=clock)
+               for config in configs]
     return {"schema_version": 1, "collected_at": clock(), "results": results}
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="Collect read-only deploy, pod and log evidence.")
-    parser.add_argument("--host", choices=sorted(TARGETS),
-                        help="Collect one host. Defaults to all.")
+    parser.add_argument("--target", choices=sorted(TARGETS),
+                        help="Collect one target. Defaults to all.")
     parser.add_argument("--timeout", type=float, default=20.0,
                         help="Per-kubectl-call timeout in seconds.")
     parser.add_argument("--output", type=Path,
@@ -228,8 +222,8 @@ def main(argv: list[str] | None = None) -> int:
 
     kubectl = functools.partial(run_kubectl, kubeconfig=kubeconfig,
                                 timeout=args.timeout)
-    hosts = [args.host] if args.host else list(TARGETS)
-    document = run(hosts, kubectl=kubectl, clock=utc_now)
+    identifiers = [args.target] if args.target else list(TARGETS)
+    document = run(identifiers, kubectl=kubectl, clock=utc_now)
     text = json.dumps(document, indent=2)
     if args.output:
         args.output.parent.mkdir(parents=True, exist_ok=True)

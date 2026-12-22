@@ -146,7 +146,7 @@ export TRIAGE_KUBECONFIG=~/.kube/config-triage-reader
 python3 live_collector.py --output runs/2026-12-21-live-evidence.json
 
 # One host
-python3 live_collector.py --host demo.cananswer.ca
+python3 live_collector.py --target demo
 
 # Tests, all offline
 python3 -m unittest discover -s tests

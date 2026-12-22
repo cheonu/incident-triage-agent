@@ -10,12 +10,14 @@ from pathlib import Path
 from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import live_collector  # noqa: E402
-from live_collector import (TARGETS, KubectlError, collect_host,  # noqa: E402
+import dataclasses  # noqa: E402
+from targets import TARGETS  # noqa: E402
+from live_collector import (KubectlError, collect_target,  # noqa: E402
                             run_kubectl)
 from k8s_reader import read_deployment  # noqa: E402
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures"
-KEYS = {"host", "namespace", "deployment", "pods", "logs", "errors"}
+KEYS = {"target", "host", "namespace", "deployment", "pods", "logs", "errors"}
 LOG_TEXT = (
     "2026-12-16T15:59:01Z 2026-12-16 10:59:01.123 | INFO     | a:b:1 - ok\n"
     "2026-12-16T15:59:02Z 2026-12-16 10:59:02.123 | INFO     | "
@@ -72,24 +74,37 @@ class Clock:
 
 def prod(overrides=None):
     fake = FakeKubectl("prod", "default", "app=receptionist", overrides)
-    return collect_host("cananswer.ca", "default",
-                        container_name="receptionist", kubectl=fake,
+    return collect_target(TARGETS["production"], kubectl=fake,
                         clock=Clock()), fake
 
 
 class TargetsTests(unittest.TestCase):
-    def test_one_namespace_per_host_and_no_shared_namespace(self):
-        self.assertEqual(len(set(TARGETS.values())), len(TARGETS))
-        self.assertEqual(TARGETS["cananswer.ca"], "default")
-        self.assertEqual(TARGETS["demo.cananswer.ca"], "client-demo")
+    def test_no_host_table_of_its_own(self):
+        # One table, in targets.py. live_collector must not keep a copy.
+        self.assertIs(live_collector.TARGETS, TARGETS)
+        self.assertFalse(hasattr(live_collector, "collect_host"))
+
+    def test_unknown_identifier_fetches_nothing(self):
+        fake = FakeKubectl("prod", "default", "app=receptionist")
+        with self.assertRaises(KeyError):
+            live_collector.run(["production", "staging"], kubectl=fake,
+                               clock=Clock())
+        self.assertEqual(fake.calls, [])
+
+    def test_collect_target_has_no_defaults(self):
+        import inspect
+        params = inspect.signature(collect_target).parameters.values()
+        self.assertTrue(all(p.default is inspect.Parameter.empty
+                            for p in params))
 
 
 class CollectHostHappyPathTests(unittest.TestCase):
     def test_prod_all_three_sources(self):
         r, fake = prod()
         self.assertEqual(set(r), KEYS)
-        self.assertEqual((r["host"], r["namespace"], r["errors"]),
-                         ("cananswer.ca", "default", []))
+        self.assertEqual((r["target"], r["host"], r["namespace"],
+                          r["errors"]),
+                         ("production", "cananswer.ca", "default", []))
         self.assertEqual(r["deployment"]["revision"], 80)
         self.assertEqual(r["pods"]["pod_count"], 1)
         self.assertEqual(r["logs"]["dropped_by_reason"], {"conversation": 1})
@@ -104,8 +119,7 @@ class CollectHostHappyPathTests(unittest.TestCase):
     def test_demo_uses_deployment_selector(self):
         selector = "app=receptionist-demo,client=demo"
         fake = FakeKubectl("demo", "client-demo", selector)
-        r = collect_host("demo.cananswer.ca", "client-demo",
-                         container_name="receptionist", kubectl=fake,
+        r = collect_target(TARGETS["demo"], kubectl=fake,
                          clock=Clock())
         self.assertEqual(fake.calls[1], pods_args("client-demo", selector))
         self.assertEqual(r["pods"]["pods"][0]["restart_count"], 1)
@@ -135,31 +149,51 @@ class ContainerNameWiringTests(unittest.TestCase):
     def test_container_name_reaches_logs_and_both_readers(self):
         fake = FakeKubectl("prod", "default", "app=receptionist",
                            {tuple(logs_args("default", "api")): LOG_TEXT})
-        r = collect_host("cananswer.ca", "default", container_name="api",
-                         kubectl=fake, clock=Clock())
+        config = dataclasses.replace(TARGETS["production"],
+                                     container_name="api")
+        r = collect_target(config, kubectl=fake, clock=Clock())
         self.assertEqual(fake.calls[2], logs_args("default", "api"))
         self.assertEqual(r["deployment"]["container_name"], "api")
         self.assertEqual(r["pods"]["container_name"], "api")
 
-    def test_run_takes_container_names_from_target_config(self):
-        import targets
-        by_host = {c.host: c.container_name for c in targets.TARGETS.values()}
+    def test_run_passes_the_config_object_itself(self):
         seen = []
-        real = live_collector.collect_host
+        real = live_collector.collect_target
 
-        def spy(host, namespace, *, container_name, kubectl, clock):
-            seen.append((host, container_name))
-            return real(host, namespace, container_name=container_name,
-                        kubectl=kubectl, clock=clock)
+        def spy(config, *, kubectl, clock):
+            seen.append(config)
+            return real(config, kubectl=kubectl, clock=clock)
 
         fake = FakeKubectl("prod", "default", "app=receptionist")
-        original = live_collector.collect_host
-        live_collector.collect_host = spy
+        live_collector.collect_target = spy
         try:
-            live_collector.run(["cananswer.ca"], kubectl=fake, clock=Clock())
+            doc = live_collector.run(["production"], kubectl=fake,
+                                     clock=Clock())
         finally:
-            live_collector.collect_host = original
-        self.assertEqual(seen, [("cananswer.ca", by_host["cananswer.ca"])])
+            live_collector.collect_target = real
+        self.assertEqual(len(seen), 1)
+        self.assertIs(seen[0], TARGETS["production"])
+        self.assertEqual(doc["results"][0]["target"], "production")
+
+    def test_every_value_comes_from_config(self):
+        calls = []
+
+        def kubectl(args):
+            calls.append(args)
+            if args[2] == "get" and args[3].startswith("deployment/"):
+                return (FIXTURES / "prod" / "deployment.json").read_text()
+            raise KubectlError("kubectl_error", "stop")
+
+        config = dataclasses.replace(
+            TARGETS["production"], namespace="client-x",
+            workload="api-server", container_name="api")
+        r = collect_target(config, kubectl=kubectl, clock=Clock())
+        self.assertEqual([c[:2] for c in calls], [["-n", "client-x"]] * 3)
+        self.assertEqual(calls[0][3], "deployment/api-server")
+        self.assertEqual(calls[2][3:6], ["deployment/api-server", "-c", "api"])
+        self.assertEqual((r["target"], r["host"], r["namespace"]),
+                         ("production", "cananswer.ca", "client-x"))
+        self.assertEqual(r["deployment"]["container_name"], "api")
 
 
 class FetchFunctionTests(unittest.TestCase):
@@ -350,7 +384,11 @@ class MainTests(unittest.TestCase):
 
     def test_unknown_host_rejected(self):
         with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
-            live_collector.main(["--host", "evil.example"])
+            live_collector.main(["--target", "evil.example"])
+
+    def test_old_host_flag_is_gone(self):
+        with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            live_collector.main(["--host", "cananswer.ca"])
 
 
 if __name__ == "__main__":

@@ -87,9 +87,13 @@ class DriftTests(unittest.TestCase):
         self.assertEqual(sorted(c.health_url for c in TARGETS.values()),
                          sorted(DEFAULT_TARGETS))
 
-    def test_hosts_and_namespaces_match_live_collector(self):
-        ours = {c.host: c.namespace for c in TARGETS.values()}
-        self.assertEqual(ours, live_collector.TARGETS)
+    def test_live_collector_uses_this_table(self):
+        self.assertIs(live_collector.TARGETS, TARGETS)
+
+    def test_no_two_targets_share_a_namespace_or_host(self):
+        configs = list(TARGETS.values())
+        self.assertEqual(len({c.namespace for c in configs}), len(configs))
+        self.assertEqual(len({c.host for c in configs}), len(configs))
 
 
 if __name__ == "__main__":
