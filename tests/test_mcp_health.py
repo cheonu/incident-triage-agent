@@ -7,7 +7,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from mcp import Client  # noqa: E402
 import live_collector  # noqa: E402
 from collector import DEFAULT_TARGETS, assess  # noqa: E402
-from mcp_server import HEALTH_URLS, create_server  # noqa: E402
+import mcp_server  # noqa: E402
+from mcp_server import create_server  # noqa: E402
+from targets import TARGETS  # noqa: E402
+import typing  # noqa: E402
 
 PROD_URL = "https://cananswer.ca/healthz"
 DEMO_URL = "https://demo.cananswer.ca/healthz"
@@ -158,20 +161,42 @@ class InputSafetyTests(unittest.IsolatedAsyncioTestCase):
 
 
 class ConfigAgreementTests(unittest.TestCase):
-    """The identifier table must not drift from the rest of the project."""
+    """The server reads targets.py. It keeps no table of its own."""
+
+    def test_no_url_table_in_the_server(self):
+        self.assertFalse(hasattr(mcp_server, "HEALTH_URLS"))
+
+    def test_literal_lists_exactly_the_configured_identifiers(self):
+        # The Literal is what the model sees as the enum. It must match the
+        # table the tool looks values up in, or a listed choice would fail.
+        self.assertEqual(sorted(typing.get_args(mcp_server.Target)),
+                         sorted(TARGETS))
 
     def test_urls_match_unit_1_default_targets(self):
-        self.assertEqual(sorted(HEALTH_URLS.values()), sorted(DEFAULT_TARGETS))
-
-    def test_hosts_match_live_collector_targets(self):
-        import targets
-        self.assertEqual(HEALTH_URLS, {i: c.health_url
-                                       for i, c in targets.TARGETS.items()})
+        self.assertEqual(sorted(c.health_url for c in TARGETS.values()),
+                         sorted(DEFAULT_TARGETS))
 
     def test_all_urls_are_https_healthz(self):
-        for url in HEALTH_URLS.values():
-            parts = urlparse(url)
+        for config in TARGETS.values():
+            parts = urlparse(config.health_url)
             self.assertEqual((parts.scheme, parts.path), ("https", "/healthz"))
+
+
+class HealthUrlFromConfigTests(unittest.IsolatedAsyncioTestCase):
+    async def test_url_comes_from_the_target_config(self):
+        import dataclasses
+        changed = dataclasses.replace(
+            TARGETS["demo"], host="status.example.com",
+            health_url="https://status.example.com/healthz")
+        fake = FakeCollect()
+        original = dict(TARGETS)
+        TARGETS["demo"] = changed
+        try:
+            await call(fake, {"target": "demo"})
+        finally:
+            TARGETS.clear()
+            TARGETS.update(original)
+        self.assertEqual(fake.calls, ["https://status.example.com/healthz"])
 
 
 if __name__ == "__main__":

@@ -23,11 +23,10 @@ from mcp.server import MCPServer
 from mcp.types import ToolAnnotations
 
 from collector import assess, collect as collect_health
+from targets import TARGETS
 
-HEALTH_URLS = {
-    "production": "https://cananswer.ca/healthz",
-    "demo": "https://demo.cananswer.ca/healthz",
-}
+# The model sees this as an enum. A test checks it lists exactly the
+# identifiers in targets.TARGETS.
 Target = Literal["production", "demo"]
 
 READ_ONLY = ToolAnnotations(read_only_hint=True)
@@ -59,7 +58,7 @@ def create_server(*, collect: Callable[[str], dict[str, Any]] = collect_health
         works end to end. A 403 on the site root is expected, and is never a
         health signal.
         """
-        url = HEALTH_URLS[target]
+        url = TARGETS[target].health_url
         found = collect(url)
         return {"target": target, "evidence": found, "assessment": assess(found)}
     return mcp
