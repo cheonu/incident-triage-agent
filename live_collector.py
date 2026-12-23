@@ -25,6 +25,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from k8s_reader import read_deployment, read_pods
+from cluster_assess import assess_cluster
 from log_reader import read_logs
 from targets import TARGETS, TargetConfig
 KUBECONFIG_ENV = "TRIAGE_KUBECONFIG"
@@ -47,7 +48,6 @@ class KubectlError(Exception):
 
 def utc_now() -> str:
     return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
-
 
 def run_kubectl(args: list[str], *, kubeconfig: str, timeout: float = 20.0,
                 runner: Callable[..., Any] = subprocess.run) -> str:
@@ -163,11 +163,14 @@ def collect_target(config: TargetConfig, *,
     kubectl(args) returns stdout or raises KubectlError. clock() returns
     a UTC "Z" timestamp, called right after each source is fetched.
 
-    Record: {target, host, namespace, deployment, pods, logs, errors}
+    Record: {target, host, namespace, deployment, pods, logs, errors,
+             cluster_state}
       deployment  read_deployment record, or None
       pods        read_pods envelope, or None
       logs        read_logs record, or None
       errors      [{source, type, message}], one per source that failed
+      cluster_state  assess_cluster of deployment and pods: {state, reasons}.
+                     Logs are not part of the grade.
 
     Order: deployment, then pods using the Deployment's own selector, then
     logs. If the deployment step gives no selector, pods is skipped with
@@ -179,13 +182,39 @@ def collect_target(config: TargetConfig, *,
     deployment = fetch_deployment(workload=config.workload, **common)
     pods = fetch_pods(selector=selector_string(deployment["result"]), **common)
     logs = fetch_logs(workload=config.workload, **common)
-    steps = (deployment, pods, logs)
+    steps = (deployment, pods, restart_settle_seconds)
+    cluster_state = assess_cluster(deployment, pods, logs)
+    cluster_state = assess_cluster(
+        deployment["result"], pods["result"],
+        restart_settle_seconds=config.restart_settle_seconds)
     return {"target": config.identifier, "host": config.host,
             "namespace": config.namespace,
             "deployment": deployment["result"],
             "pods": pods["result"],
             "logs": logs["result"],
-            "errors": [step["error"] for step in steps if step["error"]]}
+            "errors": [step["error"] for step in steps if step["error"]],
+            "cluster_state": cluster_state},
+            "cluster_state": cluster_state["state"],
+
+def exit_code(document: dict[str, Any]) -> int:
+    """What the whole run found, for a script to branch on.
+
+    Checked in this order:
+      1  any target's cluster_state is down or degraded   (page)
+      2  else any state is unknown, or any source failed   (look at the tool)
+      0  otherwise: all healthy, all collected
+    A real finding wins over a collection problem, so a logs failure on one
+    target can never hide an outage on another.
+    """
+    results = document["results"]
+    states = [r["cluster_state"]["state"] for r in results]
+    if any(state in ("down", "degraded") for state in states):
+        return 1
+    if any(state == "unknown" for state in states) or \
+            any(r["errors"] for r in results):
+        return 2
+    return 0
+
 
 def run(identifiers: list[str], *, kubectl: Callable[[list[str]], str],
         clock: Callable[[], str]) -> dict[str, Any]:
@@ -229,8 +258,7 @@ def main(argv: list[str] | None = None) -> int:
         args.output.parent.mkdir(parents=True, exist_ok=True)
         args.output.write_text(text + "\n", encoding="utf-8")
     print(text)
-    collected = all(not r["errors"] for r in document["results"])
-    return 0 if collected else 1
+    return exit_code(document)
 
 
 if __name__ == "__main__":

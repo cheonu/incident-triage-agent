@@ -153,8 +153,19 @@ python3 -m unittest discover -s tests
 ```
 
 Without `TRIAGE_KUBECONFIG` the collector refuses to run. It never falls
-back to another credential. Exit code 0 means every source was collected.
-It does not mean the service is healthy. `runs/` is gitignored because
+back to another credential.
+
+Each target gets a `cluster_state` graded from its deployment and pods by
+`cluster_assess.py` (logs are not part of the grade). The exit code is what
+the run found, checked in this order:
+
+- 1: a target is down or degraded. Page someone.
+- 2: otherwise, a state is unknown or a source could not be collected. Look
+  at the tool (for example the SSH tunnel), not the service.
+- 0: every target healthy and every source collected.
+
+A real finding wins, so a logs failure on one target never hides an outage
+on another. `runs/` is gitignored because
 evidence files describe real clients.
 
 ### What comes out

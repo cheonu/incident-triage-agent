@@ -17,7 +17,8 @@ from live_collector import (KubectlError, collect_target,  # noqa: E402
 from k8s_reader import read_deployment  # noqa: E402
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures"
-KEYS = {"target", "host", "namespace", "deployment", "pods", "logs", "errors"}
+KEYS = {"target", "host", "namespace", "deployment", "pods", "logs", "errors",
+        "cluster_state"}
 LOG_TEXT = (
     "2026-12-16T15:59:01Z 2026-12-16 10:59:01.123 | INFO     | a:b:1 - ok\n"
     "2026-12-16T15:59:02Z 2026-12-16 10:59:02.123 | INFO     | "
@@ -364,6 +365,104 @@ class RunKubectlTests(unittest.TestCase):
             run_kubectl(deploy_args("default"), kubeconfig="k",
                         runner=mock.Mock(side_effect=exc))
         self.assertEqual(len(ctx.exception.message), 500)
+
+
+def crashing_pods_text():
+    raw = json.loads((FIXTURES / "prod" / "pods.json").read_text())
+    status = raw["items"][0]["status"]["containerStatuses"][0]
+    status["state"] = {"waiting": {"reason": "CrashLoopBackOff"}}
+    status["ready"] = False
+    return json.dumps(raw)
+
+
+class ClusterStateTests(unittest.TestCase):
+    def test_prod_is_healthy(self):
+        r, _ = prod()
+        self.assertEqual(r["cluster_state"]["state"], "healthy",
+                         r["cluster_state"]["reasons"])
+
+    def test_demo_old_restart_is_healthy(self):
+        fake = FakeKubectl("demo", "client-demo",
+                           "app=receptionist-demo,client=demo")
+        r = collect_target(TARGETS["demo"], kubectl=fake, clock=Clock())
+        self.assertEqual(r["cluster_state"]["state"], "healthy",
+                         r["cluster_state"]["reasons"])
+
+    def test_window_comes_from_target_config(self):
+        # Demo's restart is about 15 days old. A 23-day window makes it recent.
+        config = dataclasses.replace(TARGETS["demo"],
+                                     restart_settle_seconds=2_000_000)
+        fake = FakeKubectl("demo", "client-demo",
+                           "app=receptionist-demo,client=demo")
+        r = collect_target(config, kubectl=fake, clock=Clock())
+        self.assertEqual(r["cluster_state"]["state"], "degraded")
+        self.assertIn("last_termination", " ".join(r["cluster_state"]["reasons"]))
+
+    def test_crash_loop_is_down(self):
+        r, _ = prod({tuple(pods_args("default", "app=receptionist")):
+                     crashing_pods_text()})
+        self.assertEqual(r["cluster_state"]["state"], "down")
+
+    def test_deployment_failure_is_unknown(self):
+        r, _ = prod({tuple(deploy_args("default")):
+                     KubectlError("kubectl_error", "Forbidden")})
+        self.assertEqual(r["cluster_state"],
+                         {"state": "unknown",
+                          "reasons": ["deployment was not collected",
+                                      "pods was not collected"]})
+
+    def test_logs_failure_does_not_change_the_grade(self):
+        r, _ = prod({tuple(logs_args("default")):
+                     KubectlError("timeout", "slow")})
+        self.assertEqual(r["cluster_state"]["state"], "healthy")
+        self.assertEqual([e["source"] for e in r["errors"]], ["logs"])
+
+
+def doc(*targets):
+    """A run document from (state, error_sources) pairs."""
+    return {"results": [
+        {"cluster_state": {"state": state, "reasons": ["x"]},
+         "errors": [{"source": s, "type": "timeout", "message": "m"}
+                    for s in sources]}
+        for state, sources in targets]}
+
+
+class ExitCodeTests(unittest.TestCase):
+    def test_all_healthy_and_collected(self):
+        self.assertEqual(live_collector.exit_code(
+            doc(("healthy", []), ("healthy", []))), 0)
+
+    def test_down_or_degraded_pages(self):
+        for state in ("down", "degraded"):
+            self.assertEqual(live_collector.exit_code(
+                doc(("healthy", []), (state, []))), 1, state)
+
+    def test_unknown_means_look_at_the_tool(self):
+        self.assertEqual(live_collector.exit_code(doc(("unknown", []))), 2)
+
+    def test_a_logs_failure_alone_is_2(self):
+        self.assertEqual(live_collector.exit_code(
+            doc(("healthy", ["logs"]))), 2)
+
+    def test_a_real_finding_wins_over_a_collection_problem(self):
+        self.assertEqual(live_collector.exit_code(
+            doc(("down", []), ("healthy", ["logs"]))), 1)
+        self.assertEqual(live_collector.exit_code(
+            doc(("unknown", ["deployment", "pods"]), ("degraded", []))), 1)
+
+    def test_main_returns_the_exit_code(self):
+        import os, tempfile
+        from unittest import mock
+        with tempfile.NamedTemporaryFile() as kubeconfig:
+            env = {"TRIAGE_KUBECONFIG": kubeconfig.name}
+            for document, expected in ((doc(("healthy", [])), 0),
+                                       (doc(("down", [])), 1),
+                                       (doc(("unknown", [])), 2)):
+                with mock.patch.dict(os.environ, env, clear=True), \
+                        mock.patch.object(live_collector, "run",
+                                          return_value=document), \
+                        redirect_stdout(io.StringIO()):
+                    self.assertEqual(live_collector.main([]), expected)
 
 
 class MainTests(unittest.TestCase):
