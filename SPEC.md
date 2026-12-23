@@ -1,7 +1,7 @@
 # Incident triage agent for CanAnswer: spec
 
-Status: Units 1 and 2 built and run live. Unit 3 built and tested, not yet
-connected to a host. Units 4 and 5 are planned, not built.
+Status: Units 1 to 3 built and run live. Unit 3 is connected to Kiro over
+stdio. Units 4 and 5 are planned, not built.
 
 ## Problem
 
@@ -93,7 +93,7 @@ fixtures captured by `capture_k8s_samples.py` and then faked.
   without `TRIAGE_KUBECONFIG` and never falls back to another credential.
   The identity is defined in `k8s/triage-reader-rbac.yaml`.
 Design brief: `UNIT2-DESIGN.md`.
-### Unit 3: MCP server (built, not yet connected to a host)
+### Unit 3: MCP server (built, connected to Kiro)
 
 `mcp_server.py` exposes the Unit 1 and Unit 2 code as five read-only tools.
 The tools add no reading rules of their own.
@@ -140,8 +140,13 @@ stays off.
 First dependency outside the standard library: `mcp`, pinned in
 `requirements.txt`. Units 1 and 2 still need nothing.
 
-Not done yet: connecting the server to a real host such as Kiro, and one
-live call of each cluster tool through it.
+Live check, 2026-12-23, through Kiro with the triage-reader kubeconfig:
+Kiro listed four tools (get_logs absent, as configured), and all six calls
+succeeded. Both targets healthy. Production at revision 80, image a5cc93b,
+0 restarts. Demo at revision 34, image 6ce81d8, 1 restart (last termination
+Unknown, exit code 255). Each host's /healthz uptime agrees with its
+container age from get_pods to within seconds, so the two sources describe
+the same process.
 
 ### Unit 4: agent loop
 
