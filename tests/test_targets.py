@@ -10,7 +10,8 @@ from targets import TARGETS, TargetConfig  # noqa: E402
 
 VALID = dict(identifier="api-prod", host="api.example.com",
              health_url="https://api.example.com/healthz",
-             namespace="client-a", workload="api", container_name="api")
+             namespace="client-a", workload="api", container_name="api",
+             restart_settle_seconds=600)
 BAD_NAMES = ["", None, 7, "-x", "--token=abc", "Api", "has space", "a/b",
              "a" * 64, "name\n", "api_server", "-", "a.b", " api"]
 GOOD_NAMES = ["api", "receptionist", "a", "my-app-2", "a" * 63, "9lives"]
@@ -78,6 +79,22 @@ class ValidationTests(unittest.TestCase):
         # The container name is configuration. The readers decide which
         # container's data to use from this value alone.
         self.assertEqual(make(container_name="api").container_name, "api")
+
+
+class RestartSettleTests(unittest.TestCase):
+    def test_cananswer_uses_thirty_minutes(self):
+        for config in TARGETS.values():
+            self.assertEqual(config.restart_settle_seconds, 1800)
+
+    def test_must_be_a_positive_whole_number(self):
+        for bad in (0, -1, 1.5, "1800", None, True):
+            with self.assertRaises(ValueError, msg=repr(bad)):
+                make(restart_settle_seconds=bad)
+
+    def test_is_required(self):
+        values = {k: v for k, v in VALID.items() if k != "restart_settle_seconds"}
+        with self.assertRaises(TypeError):
+            TargetConfig(**values)
 
 
 class DriftTests(unittest.TestCase):

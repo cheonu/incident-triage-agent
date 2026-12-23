@@ -33,6 +33,9 @@ class TargetConfig:
     namespace: str
     workload: str
     container_name: str
+    # How long after a container restart the target counts as settled.
+    # A restart more recent than this grades the target degraded.
+    restart_settle_seconds: int
 
     def __post_init__(self) -> None:
         for field in ("identifier", "namespace", "workload", "container_name"):
@@ -42,6 +45,11 @@ class TargetConfig:
         parts = urlparse(self.health_url)
         if parts.scheme != "https" or not parts.hostname:
             raise ValueError("health_url must be an https URL")
+        if (isinstance(self.restart_settle_seconds, bool)
+                or not isinstance(self.restart_settle_seconds, int)
+                or self.restart_settle_seconds <= 0):
+            raise ValueError("restart_settle_seconds must be a positive "
+                             "whole number of seconds")
         if parts.hostname != self.host:
             raise ValueError("health_url host must equal host")
 
@@ -50,10 +58,10 @@ TARGETS: dict[str, TargetConfig] = {
         identifier="production", host="cananswer.ca",
         health_url="https://cananswer.ca/healthz",
         namespace="default", workload="receptionist",
-        container_name="receptionist"),
+        container_name="receptionist", restart_settle_seconds=1800),
     "demo": TargetConfig(
         identifier="demo", host="demo.cananswer.ca",
         health_url="https://demo.cananswer.ca/healthz",
         namespace="client-demo", workload="receptionist",
-        container_name="receptionist"),
+        container_name="receptionist", restart_settle_seconds=1800),
 }
