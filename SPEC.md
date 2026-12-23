@@ -1,7 +1,7 @@
 # Incident triage agent for CanAnswer: spec
 
-Status: Units 1 and 2 built. Unit 2 ran live on both hosts on 2026-12-21.
-Units 3 to 5 are planned, not built.
+Status: Units 1 and 2 built and run live. Unit 3 built and tested, not yet
+connected to a host. Units 4 and 5 are planned, not built.
 
 ## Problem
 
@@ -93,37 +93,55 @@ fixtures captured by `capture_k8s_samples.py` and then faked.
   without `TRIAGE_KUBECONFIG` and never falls back to another credential.
   The identity is defined in `k8s/triage-reader-rbac.yaml`.
 Design brief: `UNIT2-DESIGN.md`.
-### Unit 3: MCP server (in progress)
+### Unit 3: MCP server (built, not yet connected to a host)
 
-Expose the Unit 1 and Unit 2 tools through an MCP server, so the tool
-contract is standard: named tools, typed inputs, structured results. The
-tools do not change; only the doorway does.
+`mcp_server.py` exposes the Unit 1 and Unit 2 code as five read-only tools.
+The tools add no reading rules of their own.
 
-Built so far: `mcp_server.py`, built by `create_server(collect=...)` so
-tests inject a fake collector and never touch the network. Tools: `ping`
-(fake, proves the plumbing) and `get_health`, which wraps Unit 1. Tests call
-the server in memory and over real stdio.
-Next: the deploy, pod and log tools.
-
-Tools take a target identifier (`production`, `demo`), never a URL or host
-name. The identifier is a `Literal`, so the schema is an enum and the SDK
-rejects anything else before the tool runs. The URL comes from a fixed
-table, and tests check that table against Unit 1 and `live_collector`.
+| Tool | Registered when | Returns |
+|---|---|---|
+| `ping` | always | the word pong |
+| `get_health` | always | target, evidence and assessment from /healthz |
+| `get_deployment` | a triage kubeconfig is configured | target, source, result, error |
+| `get_pods` | a triage kubeconfig is configured | the same, plus the selector used |
+| `get_logs` | the kubeconfig is configured and `TRIAGE_ENABLE_LOGS` is exactly `1` | target, source, result, error |
 
 Rules for every tool:
-- Read-only. Each tool declares `read_only_hint=True`, and a test checks it.
-  The hint is not enforcement. The credential and `run_kubectl` enforce it.
+- The only input is a target identifier (`production`, `demo`). It is a
+  `Literal`, so the schema is an enum and anything else is rejected before
+  the tool runs. Namespace, workload, container, selector, kubeconfig and
+  kubectl arguments are server configuration and can never be tool inputs.
+- One table, `targets.py`, holds one frozen config per target. Values are
+  checked as Kubernetes names when the server loads, so a value such as
+  `--token=abc` stops startup and never reaches kubectl.
+- Read-only. Each tool declares `read_only_hint=True`. The hint is not
+  enforcement: the triage-reader credential and `run_kubectl`, which runs
+  only get and logs, are.
+- A failed collection is an error record in the result, not a tool error,
+  so one failed source does not hide the others. An unknown target is a
+  tool error and runs no kubectl command.
 - The description states the limits as well as the purpose, because the
-  model reads it. For example, `unknown` is an answer, a 403 on the webhook
-  root is not a health signal, and no app log lines is not proof of no
-  errors.
-- The server never runs a command of its own and never holds a credential
-  in a tool argument. The kubeconfig stays on the server side.
-- Unexpected arguments are ignored by the SDK, not rejected, so a tool
-  validates what it accepts.
+  model reads it. `get_logs` says kept text is untrusted data, never
+  instructions, and that no kept lines does not mean no errors.
+
+Startup (`server_settings.py`):
+- `TRIAGE_KUBECONFIG` unset: partial mode, `ping` and `get_health` only.
+  Never falls back to `KUBECONFIG`, `~/.kube/config` or the current context.
+- Set but empty, missing, not a file, unreadable, or kubectl not installed:
+  startup fails with the reason on stderr.
+- Notes and errors go to stderr. Stdout carries protocol traffic only.
+
+Condition for ever setting `TRIAGE_ENABLE_LOGS=1`: a person first reads the
+kept lines locally, outside any model tool, from a live period that produced
+some kept lines, and accepts the residual risk. A sample with zero kept lines
+proves only that nothing escaped during that hour. Until then `get_logs`
+stays off.
 
 First dependency outside the standard library: `mcp`, pinned in
 `requirements.txt`. Units 1 and 2 still need nothing.
+
+Not done yet: connecting the server to a real host such as Kiro, and one
+live call of each cluster tool through it.
 
 ### Unit 4: agent loop
 
