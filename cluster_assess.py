@@ -148,8 +148,3 @@ def assess_cluster(deployment: dict[str, Any] | None,
                         "main container",
                         "running_image matches desired_image",
                         f"no restart within {restart_settle_seconds}s"]}
-    
-
-
-
-    raise NotImplementedError
