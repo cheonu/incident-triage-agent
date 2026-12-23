@@ -178,12 +178,13 @@ def collect_target(config: TargetConfig, *,
     Error types: kubectl_error, timeout, kubectl_missing (from KubectlError),
     invalid_response (bad JSON, or a reader's ValueError), skipped.
     """
-    common = {"namespace":config.namespace,"container_name":config.container_name, "kubectl": kubectl, "clock": clock}
+    common = {"namespace": config.namespace,
+              "container_name": config.container_name,
+              "kubectl": kubectl, "clock": clock}
     deployment = fetch_deployment(workload=config.workload, **common)
     pods = fetch_pods(selector=selector_string(deployment["result"]), **common)
     logs = fetch_logs(workload=config.workload, **common)
-    steps = (deployment, pods, restart_settle_seconds)
-    cluster_state = assess_cluster(deployment, pods, logs)
+    steps = (deployment, pods, logs)
     cluster_state = assess_cluster(
         deployment["result"], pods["result"],
         restart_settle_seconds=config.restart_settle_seconds)
@@ -193,8 +194,8 @@ def collect_target(config: TargetConfig, *,
             "pods": pods["result"],
             "logs": logs["result"],
             "errors": [step["error"] for step in steps if step["error"]],
-            "cluster_state": cluster_state},
-            "cluster_state": cluster_state["state"],
+            "cluster_state": cluster_state}
+
 
 def exit_code(document: dict[str, Any]) -> int:
     """What the whole run found, for a script to branch on.
