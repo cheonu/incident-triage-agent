@@ -60,133 +60,91 @@ def assess_cluster(deployment: dict[str, Any] | None,
     restart_settle_seconds comes from the target config.
     Returns {"state": ..., "reasons": [...]}. Never mutates its inputs.
     """
-    cannot_judge = early_exit(deployment, pods)              # rules 1 to 2
-    if cannot_judge:
-        return cannot_judge
-
-    cautions = stale_generation(deployment)                  # rule 3
-    pod_list = pods.get("pods") or []
-
-    down = down_reasons(deployment, pod_list)                # rules 4 to 6
-    if down:
-        return {"state": "down", "reasons": down + cautions}
-
-    problems = degraded_reasons(deployment, pods, pod_list,  # rules 7 to 11
-                                restart_settle_seconds)
-    if problems or cautions:
-        return {"state": "degraded", "reasons": problems + cautions}
-    return healthy(deployment, pod_list, restart_settle_seconds)  # rule 12
-
-
-def early_exit(deployment: dict[str, Any] | None,
-               pods: dict[str, Any] | None) -> dict[str, Any] | None:
-    """Rules 1 to 2: a result when grading is not possible, else None."""
-    missing = [name for name, record in (("deployment", deployment),
-                                         ("pods", pods)) if record is None]
+    missing = []
+    if deployment is None:
+        missing.append("deployment")
+    if pods is None:
+        missing.append("pods")
     if missing:
         return {"state": "unknown",
                 "reasons": [f"{name} was not collected" for name in missing]}
+    
     wanted = deployment.get("replicas_wanted")
     if wanted is None:
         return {"state": "unknown", "reasons": ["replicas_wanted is unknown"]}
     if wanted == 0:
         return {"state": "unknown", "reasons": ["replicas_wanted is 0"]}
-    return None
 
-
-def stale_generation(deployment: dict[str, Any]) -> list[str]:
-    """Rule 3: a caution when status describes an older spec, else []."""
+    cautions = []
     generation = deployment.get("generation")
     observed = deployment.get("observed_generation")
-    if (isinstance(generation, int) and isinstance(observed, int)
-            and observed < generation):
-        return [f"observed_generation is {observed}, generation is "
-                f"{generation}: Deployment status does not yet describe "
-                "the current spec"]
-    return []
+    if (isinstance(generation, int) and isinstance(observed, int) and observed < generation):
+        cautions.append(f"observed_generation is {observed}, generation is "
+                        f"{generation}: Deployment status does not yet "
+                        "describe the current spec")
 
-
-def down_reasons(deployment: dict[str, Any],
-                 pod_list: list[dict[str, Any]]) -> list[str]:
-    """Rules 4 to 6: the first down finding, as a list of reasons, else []."""
     conditions = deployment.get("conditions") or []
     progressing = next((c for c in conditions
                         if c.get("type") == "Progressing"), None)
     if (progressing is not None
             and progressing.get("status") == "False"
             and progressing.get("reason") == "ProgressDeadlineExceeded"):
-        return ["conditions.Progressing is False (ProgressDeadlineExceeded)"]
+        return {"state": "down",
+                "reasons": ["conditions.Progressing is False "
+                            "(ProgressDeadlineExceeded)"] + cautions}
 
+    pod_list = pods.get("pods") or []
     if not pod_list:
-        return [f"pod_count is 0 with replicas_wanted "
-                f"{deployment.get('replicas_wanted')}"]
+        return {"state": "down",
+                "reasons": [f"pod_count is 0 with replicas_wanted {wanted}"]
+                + cautions}
 
+    ready = [p for p in pod_list if p.get("container_ready") is True]
     broken = [broken_reason(p) for p in pod_list if broken_reason(p)]
-    if broken and not ready_pods(pod_list):
-        return broken
-    return []
+    if broken and not ready:
+        return {"state": "down", "reasons": broken + cautions}
 
 
-def degraded_reasons(deployment: dict[str, Any], pods: dict[str, Any],
-                     pod_list: list[dict[str, Any]],
-                     restart_settle_seconds: int) -> list[str]:
-    """Rules 7 to 11: every degraded finding. All are checked and kept."""
-    wanted = deployment.get("replicas_wanted")
-    ready = ready_pods(pod_list)
-    problems = [broken_reason(p) for p in pod_list if broken_reason(p)]  # 7
 
-    for pod in pod_list:                                                 # 8
+    
+
+
+    # Degraded rules: every one is checked, and every reason is kept.
+    problems = list(broken)                      # rule 7: broken beside a ready pod
+    for pod in pod_list:                          # rule 8: not ready, or terminating
         if pod.get("deletion_timestamp"):
             problems.append(f"{pod_ref(pod)}.deletion_timestamp is set: "
                             "the pod is terminating")
         if pod.get("container_ready") is not True and not broken_reason(pod):
             problems.append(f"{pod_ref(pod)}.container_ready is "
                             f"{pod.get('container_ready')!r}")
-
-    if len(ready) < wanted:                                              # 9
+    if len(ready) < wanted:                       # rule 9: fewer ready than wanted
         problems.append(f"{len(ready)} of {wanted} wanted pods have a ready "
                         "main container")
-
-    desired = deployment.get("desired_image")                            # 10
+    desired = deployment.get("desired_image")     # rule 10: image mismatch
     for pod in pod_list:
         running = pod.get("running_image")
         if desired and running and running != desired:
             problems.append(f"{pod_ref(pod)}.running_image {running!r} differs "
                             f"from desired_image {desired!r}")
+    for pod in pod_list:                          # rule 11: recent restart
+        last = pod.get("last_termination") or {}
+        age = age_seconds(last.get("finished_at"), pods.get("collected_at"))
+        if age is None or age >= restart_settle_seconds:
+            continue
+        if age < 0:
+            problems.append(f"{pod_ref(pod)}.last_termination.finished_at is "
+                            f"{-age:.0f}s after pods.collected_at: clock skew")
+        else:
+            problems.append(f"{pod_ref(pod)}.last_termination.finished_at is "
+                            f"{age:.0f}s before pods.collected_at, within "
+                            f"{restart_settle_seconds}s")
 
-    for pod in pod_list:                                                 # 11
-        reason = recent_restart(pod, pods.get("collected_at"),
-                                restart_settle_seconds)
-        if reason:
-            problems.append(reason)
-    return problems
-
-
-def healthy(deployment: dict[str, Any], pod_list: list[dict[str, Any]],
-            restart_settle_seconds: int) -> dict[str, Any]:
-    """Rule 12: nothing above fired."""
-    return {"state": "healthy",
-            "reasons": [f"{len(ready_pods(pod_list))} of "
-                        f"{deployment.get('replicas_wanted')} wanted pods have "
-                        "a ready main container",
+    problems += cautions                          # stale status: never healthy
+    if problems:
+        return {"state": "degraded", "reasons": problems}
+    return {"state": "healthy",                   # rule 12
+            "reasons": [f"{len(ready)} of {wanted} wanted pods have a ready "
+                        "main container",
                         "running_image matches desired_image",
                         f"no restart within {restart_settle_seconds}s"]}
-
-
-def ready_pods(pod_list: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Pods whose main container is ready. None (container absent) is not."""
-    return [p for p in pod_list if p.get("container_ready") is True]
-
-
-def recent_restart(pod: dict[str, Any], collected_at: Any,
-                   restart_settle_seconds: int) -> str | None:
-    """Rule 11 for one pod: a reason if it restarted inside the window."""
-    last = pod.get("last_termination") or {}
-    age = age_seconds(last.get("finished_at"), collected_at)
-    if age is None or age >= restart_settle_seconds:
-        return None
-    if age < 0:
-        return (f"{pod_ref(pod)}.last_termination.finished_at is "
-                f"{-age:.0f}s after pods.collected_at: clock skew")
-    return (f"{pod_ref(pod)}.last_termination.finished_at is {age:.0f}s "
-            f"before pods.collected_at, within {restart_settle_seconds}s")
