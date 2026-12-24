@@ -14,6 +14,9 @@ class GoodAI:
         self.case = case
 
     def __call__(self, request):
+        pods = [e for e in request["evidence"] if e["tool"] == "get_pods"]
+        if pods and all(e["result"].get("error") for e in pods):
+            return {"call": {"tool": "get_pods", "target": "demo"}}  # try again
         ids = {e["tool"]: e["id"] for e in request["evidence"]}
         cite = ids.get(self.case.fault_tool, "E1")
         word = self.case.fault_word or "nothing wrong"
@@ -41,21 +44,25 @@ class EvalTests(unittest.TestCase):
         scores = [evals.run_case(c, GoodAI(c))["score"] for c in evals.CASES]
         s = evals.summary(scores)
         self.assertEqual((s["rules_correct"], s["cited_fault"], s["named_fault"]),
-                         ("6/6", "5/5", "5/5"))
+                         ("7/7", "6/6", "6/6"))
         self.assertEqual(s["dropped_claims"], 0)
+        self.assertTrue(all(v == "1/1" for v in s["passed_every_run"].values()))
 
     def test_a_guessing_ai_scores_zero_and_its_claims_are_dropped(self):
         scores = [evals.run_case(c, GuessingAI())["score"] for c in evals.CASES]
         s = evals.summary(scores)
-        self.assertEqual((s["cited_fault"], s["named_fault"]), ("0/5", "0/5"))
-        self.assertEqual(s["dropped_claims"], 6)
-        self.assertEqual(s["rules_correct"], "6/6")
+        self.assertEqual((s["cited_fault"], s["named_fault"]), ("0/6", "0/6"))
+        self.assertEqual(s["dropped_claims"], 7)
+        # Without a retry, the flaky case never sees the crash loop.
+        self.assertEqual(s["rules_correct"], "6/7")
 
     def test_cases_never_touch_the_cluster(self):
         for case in evals.CASES:
             tools = evals.tools_for(case)
             self.assertEqual(sorted(tools),
                              ["get_deployment", "get_health", "get_pods"])
+            if case.first_pods_fail:
+                tools["get_pods"]("demo")        # use up the timed-out call
             tools["get_pods"]("demo")["result"]["pods"].clear()
             self.assertTrue(tools["get_pods"]("demo")["result"]["pods"])
 
@@ -65,6 +72,47 @@ class EvalTests(unittest.TestCase):
             text = json.dumps({n: f("demo") for n, f in evals.tools_for(case).items()})
             for name in ("ComfortLine", "Brantford", "cananswer.ca"):
                 self.assertNotIn(name, text)
+
+
+class FlakyCaseTests(unittest.TestCase):
+    def case(self):
+        return next(c for c in evals.CASES if c.name == "flaky_first_look")
+
+    def test_first_pods_call_times_out_then_works(self):
+        tools = evals.tools_for(self.case())
+        self.assertEqual(tools["get_pods"]("demo")["error"]["type"], "timeout")
+        self.assertIsNotNone(tools["get_pods"]("demo")["result"])
+
+    def test_a_good_ai_retries_and_cites_the_new_evidence(self):
+        result = evals.run_case(self.case(), GoodAI(self.case()))
+        score, report = result["score"], result["report"]
+        self.assertEqual(score["extra_calls"], 1)
+        self.assertEqual(report["claims"][0]["cites"], ["E4"])
+        self.assertTrue(evals.passed(score))
+
+    def test_without_a_retry_the_rules_cannot_see_it(self):
+        result = evals.run_case(self.case(), GuessingAI())
+        self.assertEqual(result["report"]["state"]["cluster"]["state"], "unknown")
+        self.assertFalse(evals.passed(result["score"]))
+
+
+class RepeatTests(unittest.TestCase):
+    def test_summary_groups_runs_by_case(self):
+        good = {"rules_correct": True, "cited_fault": True, "named_fault": True,
+                "dropped_claims": 0, "cost_usd": 0.001}
+        bad = {**good, "named_fault": False}
+        scores = [{**good, "case": "a"}, {**bad, "case": "a"},
+                  {**good, "case": "a"}, {**good, "case": "b"}]
+        s = evals.summary(scores)
+        self.assertEqual(s["passed_every_run"], {"a": "2/3", "b": "1/1"})
+        self.assertEqual(s["runs"], 4)
+
+    def test_repeat_is_bounded(self):
+        import io
+        from contextlib import redirect_stderr
+        with redirect_stderr(io.StringIO()):
+            self.assertEqual(evals.main(["--repeat", "50"]), 2)
+            self.assertEqual(evals.main(["--repeat", "0"]), 2)
 
 
 if __name__ == "__main__":

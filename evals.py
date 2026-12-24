@@ -6,9 +6,12 @@ then each case costs a fraction of a cent.
 
   python3 evals.py                 # real DeepSeek, key from .env
   python3 evals.py --output runs/evals.json
+  python3 evals.py --repeat 3      # each case 3 times, to see consistency
 
 Scores per case:
-  rules_correct     the rules gave the expected health and cluster state
+  rules_correct     the rules gave the expected health and cluster state,
+                    from the evidence the run collected
+  extra_calls       tool calls the AI asked for beyond the first look
   cited_fault       a kept claim cites the evidence that shows the fault
   named_fault       a kept claim names the fault (for example CrashLoopBackOff)
   dropped_claims    claims removed by the citation checker
@@ -64,6 +67,7 @@ class Case:
     expected_cluster: str
     fault_tool: str | None        # whose evidence shows the fault
     fault_word: str | None        # a word a good claim would contain
+    first_pods_fail: bool = False # the first-look get_pods times out
 
 
 def unchanged(d, p):
@@ -104,7 +108,19 @@ CASES = (
     Case("recent_oom_restart", "demo dropped a call a few minutes ago",
          health("demo"), recent_oom, "healthy", "degraded", "get_pods",
          "OOMKilled"),
+    # Harder: the first look at the pods times out. The fault is only found
+    # if the AI asks for get_pods again.
+    Case("flaky_first_look", "demo is not answering calls",
+         health("demo", status=None,
+                error={"type": "network_error", "message": "connection refused"}),
+         crash_loop, "down", "down", "get_pods", "CrashLoopBackOff",
+         first_pods_fail=True),
 )
+
+TIMED_OUT = {"target": "demo", "source": "pods", "result": None,
+             "selector": "app=receptionist-demo,client=demo",
+             "error": {"source": "pods", "type": "timeout",
+                       "message": "kubectl did not finish within 20.0s"}}
 
 
 def tools_for(case: Case) -> dict[str, Callable[[str], Any]]:
@@ -117,11 +133,22 @@ def tools_for(case: Case) -> dict[str, Callable[[str], Any]]:
         "get_pods": {"target": "demo", "source": "pods", "result": p,
                      "error": None, "selector": "app=receptionist-demo,client=demo"},
     }
-    return {name: (lambda target, r=result: copy.deepcopy(r))
-            for name, result in served.items()}
+    tools = {name: (lambda target, r=result: copy.deepcopy(r))
+             for name, result in served.items()}
+    if case.first_pods_fail:
+        calls = {"n": 0}
+
+        def flaky_pods(target):
+            calls["n"] += 1
+            return copy.deepcopy(TIMED_OUT if calls["n"] == 1
+                                 else served["get_pods"])
+
+        tools["get_pods"] = flaky_pods
+    return tools
 
 
 def score(case: Case, report: dict[str, Any]) -> dict[str, Any]:
+    # The last result per tool is what the rules graded, so cite that one.
     ids = {e["tool"]: e["id"] for e in report["evidence"] if e["target"] == "demo"}
     claims = report["claims"]
     fault_id = ids.get(case.fault_tool) if case.fault_tool else None
@@ -136,6 +163,7 @@ def score(case: Case, report: dict[str, Any]) -> dict[str, Any]:
             any(fault_id in c["cites"] for c in claims),
         "named_fault": None if case.fault_word is None else
             any(case.fault_word.lower() in c["text"].lower() for c in claims),
+        "extra_calls": report["tool_calls"],
         "claims": len(claims),
         "dropped_claims": len(report["dropped_claims"]),
         "stopped_because": report["stopped_because"],
@@ -153,11 +181,23 @@ def run_case(case: Case, model: Callable) -> dict[str, Any]:
     return {"score": score(case, report), "report": report}
 
 
+def passed(score: dict[str, Any]) -> bool:
+    """Every check that applies to this case came out true."""
+    return all(score[k] is not False
+               for k in ("rules_correct", "cited_fault", "named_fault"))
+
+
 def summary(scores: list[dict[str, Any]]) -> dict[str, Any]:
     def rate(key):
         values = [s[key] for s in scores if s[key] is not None]
         return f"{sum(values)}/{len(values)}"
-    return {"cases": len(scores), "rules_correct": rate("rules_correct"),
+    per_case: dict[str, list[bool]] = {}
+    for s in scores:
+        per_case.setdefault(s["case"], []).append(passed(s))
+    return {"runs": len(scores),
+            "passed_every_run": {name: f"{sum(r)}/{len(r)}"
+                                 for name, r in per_case.items()},
+            "rules_correct": rate("rules_correct"),
             "cited_fault": rate("cited_fault"), "named_fault": rate("named_fault"),
             "dropped_claims": sum(s["dropped_claims"] for s in scores),
             "cost_usd": round(sum(s["cost_usd"] for s in scores), 4)}
@@ -168,14 +208,20 @@ def main(argv: list[str] | None = None) -> int:
     import os
     parser = argparse.ArgumentParser(description="Score triage on fault cases.")
     parser.add_argument("--output", type=Path)
+    parser.add_argument("--repeat", type=int, default=1,
+                        help="Run each case this many times (1 to 10).")
     args = parser.parse_args(argv)
+    if not 1 <= args.repeat <= 10:
+        print("--repeat must be between 1 and 10", file=sys.stderr)
+        return 2
     key = os.environ.get(KEY_ENV) or load_env_file(
         Path(__file__).resolve().parent / ".env").get(KEY_ENV)
     if not key:
         print(f"{KEY_ENV} is not set", file=sys.stderr)
         return 2
     model = DeepSeekModel(key)
-    results = [run_case(case, model) for case in CASES]
+    results = [run_case(case, model) for case in CASES
+               for _ in range(args.repeat)]
     scores = [r["score"] for r in results]
     document = {"summary": summary(scores), "scores": scores,
                 "reports": [r["report"] for r in results]}
