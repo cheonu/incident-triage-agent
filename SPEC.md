@@ -1,7 +1,7 @@
 # Incident triage agent for CanAnswer: spec
 
-Status: Units 1 to 3 built and run live. Unit 3 is connected to Kiro over
-stdio. Units 4 and 5 are planned, not built.
+Status: Units 1 to 4 built and run live. Unit 3 is connected to Kiro over
+stdio. Unit 5 (evals) in progress.
 
 ## Problem
 
@@ -148,12 +148,30 @@ Unknown, exit code 255). Each host's /healthz uptime agrees with its
 container age from get_pods to within seconds, so the two sources describe
 the same process.
 
-### Unit 4: agent loop
+### Unit 4: agent loop (built, first live run done)
 
-A model receives an alert plus the tools, decides what evidence to gather,
-and returns a diagnosis with cited evidence, a confidence statement, and
-the next human action. Guardrails: a step budget, a cost budget, read-only
-tools only, and a hard rule that uncited claims are dropped.
+`triage_cli.py --target demo --alert "..."` runs one read-only triage. The
+loop (`triage.py`) takes a first look with get_health, get_deployment and
+get_pods, then lets the AI ask for up to 8 more tool calls before it must
+answer. Every tool result gets an id (E1, E2 ...) in an append-only log
+(`evidence.py`). The citation checker (`citations.py`) drops any claim that
+cites nothing or cites an id that does not exist. The state in the report
+always comes from Unit 1's assess and `assess_cluster`, never from the AI.
+
+AI: DeepSeek (`deepseek-flash`) through its OpenAI-format API, standard
+library only (`deepseek_model.py`). The key is DEEPSEEK_API_KEY, from the
+environment or a git-ignored `.env`. The AI sees an allowlist of health
+fields: the client business name is not sent, and a field the server adds
+later stays hidden until it is added on purpose. get_logs is not offered.
+
+First live run, demo, alert "demo looks down": the AI answered from the
+first look with no extra calls, made three claims, each citing real
+evidence, and none were dropped. Rules said healthy. Its next action was to
+check the monitor that raised the alert, since all evidence disagreed with
+it. Cost: 1,300 input and 560 output tokens, about 0.1 cent.
+
+Not built yet: a cost limit per run (tokens are counted and reported), and
+the stricter citation check that the quoted value appears in the evidence.
 
 ### Unit 5: evals and tracing
 
