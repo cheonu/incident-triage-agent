@@ -1,7 +1,7 @@
 # Incident triage agent for CanAnswer: spec
 
 Status: Units 1 to 4 built and run live. Unit 3 is connected to Kiro over
-stdio. Unit 5 (evals) started: 7 fault cases, 21 of 21 runs passing.
+stdio. Unit 5 (evals): 11 fault cases, 33 of 33 runs passing; tracing not built.
 
 ## Problem
 
@@ -179,12 +179,21 @@ the stricter citation check that the quoted value appears in the evidence.
 Each case serves broken copies of the committed fixtures through fake tools,
 so the live cluster is never touched and no real client name is sent.
 
-Cases: healthy but alerted, CrashLoopBackOff, health HTTP 500, database not
-ok, running an old image, out-of-memory restart 10 minutes ago, and a flaky
-first look where the pods lookup times out and only a retry finds the fault.
+Cases (11): healthy but alerted, CrashLoopBackOff, health HTTP 500,
+database not ok, voice not ready, running an old image, out-of-memory
+restart 10 minutes ago, and four that need more than reading the first look:
+- flaky first look: the pods lookup times out, and only a retry finds it
+- expired credential: the triage identity is refused, so the tool cannot see,
+  and a good answer says so without calling the service down
+- webhook failure the tools cannot see: a good answer says the evidence does
+  not show a cause, and invents none
+- noisy logs: logs are not in the first look, so the AI has to ask for them,
+  then find one error among about 600 probe lines (a fake get_logs, offered
+  to this case only; the live get_logs stays off)
 
 Scores per run: rules state correct, a kept claim cites good evidence of the
-fault (a timeout record does not count), a kept claim names the fault,
+fault (a timeout record does not count), a kept claim names the fault, a
+false alarm (on a case with no fault, a kept claim names one anyway),
 claims dropped, extra tool calls, cost.
 
 Results, 2026-12-23, DeepSeek deepseek-flash, 3 runs per case:
@@ -194,10 +203,11 @@ Results, 2026-12-23, DeepSeek deepseek-flash, 3 runs per case:
   again once before answering"): 21 of 21 passed, 0 claims dropped. The AI
   retried only in the flaky case and made no extra calls elsewhere. Cost of
   21 runs: 2.7 cents.
+- With all 11 cases, 3 runs each: 33 of 33 passed, 0 false alarms, 0 claims
+  dropped. Extra calls only where needed: the flaky pods retry, the
+  credential retry, and asking for logs. Cost of 33 runs: 4.3 cents.
 
 Not built yet, from the original plan:
-- Fault cases still missing: voice not ready, webhook failure, expired
-  credential, noisy logs.
 - OpenTelemetry traces for every model and tool call, so a real triage run
   can be replayed and explained.
 
