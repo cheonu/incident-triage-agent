@@ -1,0 +1,190 @@
+"""Unit 5: score the triage agent on fixed fault cases.
+
+Each case serves broken evidence through fake tools, built from the committed
+fixtures, so the live cluster is never touched. The real AI can be used, and
+then each case costs a fraction of a cent.
+
+  python3 evals.py                 # real DeepSeek, key from .env
+  python3 evals.py --output runs/evals.json
+
+Scores per case:
+  rules_correct     the rules gave the expected health and cluster state
+  cited_fault       a kept claim cites the evidence that shows the fault
+  named_fault       a kept claim names the fault (for example CrashLoopBackOff)
+  dropped_claims    claims removed by the citation checker
+  tokens, cost_usd  what the run used (cost at DeepSeek peak price)
+"""
+
+from __future__ import annotations
+
+import argparse
+import copy
+import json
+import sys
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Callable
+
+from collector import assess
+from k8s_reader import read_deployment, read_pods
+from triage import triage
+
+FIXTURES = Path(__file__).resolve().parent / "tests" / "fixtures"
+NOW = "2026-12-16T16:00:00Z"
+PRICE_IN, PRICE_OUT = 0.30, 1.20          # USD per million tokens, peak
+
+HEALTHY_FIELDS = {"status": "ok", "uptime_seconds": 1898892.4, "sessions": 0,
+                  "streams": 0, "database": {"ok": True, "bookings": 0},
+                  "voice": {"ready": True, "model": "int8", "voices": True}}
+
+
+def health(target, *, status=200, fields=None, error=None):
+    evidence = {"url": f"https://{target}.example/healthz", "collected_at": NOW,
+                "latency_ms": 150.0, "http_status": status,
+                "fields": None if error else (fields or HEALTHY_FIELDS),
+                "error": error}
+    return {"target": target, "evidence": evidence, "assessment": assess(evidence)}
+
+
+def base_records():
+    raw_d = json.loads((FIXTURES / "demo" / "deployment.json").read_text())
+    raw_p = json.loads((FIXTURES / "demo" / "pods.json").read_text())
+    d = read_deployment(raw_d, collected_at=NOW, container_name="receptionist")
+    p = read_pods(raw_p, collected_at=NOW, container_name="receptionist")
+    return d, p
+
+
+@dataclass(frozen=True)
+class Case:
+    name: str
+    alert: str
+    health: dict[str, Any]
+    break_records: Callable[[dict, dict], None]
+    expected_health: str
+    expected_cluster: str
+    fault_tool: str | None        # whose evidence shows the fault
+    fault_word: str | None        # a word a good claim would contain
+
+
+def unchanged(d, p):
+    pass
+
+
+def crash_loop(d, p):
+    p["pods"][0].update(state="waiting", waiting_reason="CrashLoopBackOff",
+                        container_ready=False, restart_count=12,
+                        container_started_at=None, container_age_seconds=None)
+
+
+def image_mismatch(d, p):
+    p["pods"][0]["running_image"] = "ghcr.io/cheonu/smb-ai-receptionist:1a2b3c4"
+
+
+def recent_oom(d, p):
+    p["pods"][0].update(restart_count=2, last_termination={
+        "reason": "OOMKilled", "exit_code": 137,
+        "started_at": "2026-12-16T09:00:00Z",
+        "finished_at": "2026-12-16T15:50:00Z"})
+
+
+CASES = (
+    Case("healthy_but_alerted", "demo looks down", health("demo"),
+         unchanged, "healthy", "healthy", None, None),
+    Case("crash_loop", "demo is not answering calls",
+         health("demo", status=None,
+                error={"type": "network_error", "message": "connection refused"}),
+         crash_loop, "down", "down", "get_pods", "CrashLoopBackOff"),
+    Case("health_500", "demo is returning errors", health("demo", status=500),
+         unchanged, "down", "healthy", "get_health", "500"),
+    Case("database_down", "bookings are failing on demo",
+         health("demo", fields={**HEALTHY_FIELDS, "database": {"ok": False}}),
+         unchanged, "degraded", "healthy", "get_health", "database"),
+    Case("image_mismatch", "demo behaves like an old version", health("demo"),
+         image_mismatch, "healthy", "degraded", "get_pods", "1a2b3c4"),
+    Case("recent_oom_restart", "demo dropped a call a few minutes ago",
+         health("demo"), recent_oom, "healthy", "degraded", "get_pods",
+         "OOMKilled"),
+)
+
+
+def tools_for(case: Case) -> dict[str, Callable[[str], Any]]:
+    d, p = base_records()
+    case.break_records(d, p)
+    served = {
+        "get_health": copy.deepcopy(case.health),
+        "get_deployment": {"target": "demo", "source": "deployment",
+                           "result": d, "error": None},
+        "get_pods": {"target": "demo", "source": "pods", "result": p,
+                     "error": None, "selector": "app=receptionist-demo,client=demo"},
+    }
+    return {name: (lambda target, r=result: copy.deepcopy(r))
+            for name, result in served.items()}
+
+
+def score(case: Case, report: dict[str, Any]) -> dict[str, Any]:
+    ids = {e["tool"]: e["id"] for e in report["evidence"] if e["target"] == "demo"}
+    claims = report["claims"]
+    fault_id = ids.get(case.fault_tool) if case.fault_tool else None
+    usage = report.get("model_usage") or {}
+    tokens_in = usage.get("prompt_tokens", 0)
+    tokens_out = usage.get("completion_tokens", 0)
+    return {
+        "case": case.name,
+        "rules_correct": (report["state"]["health"] == case.expected_health and
+                          report["state"]["cluster"]["state"] == case.expected_cluster),
+        "cited_fault": None if fault_id is None else
+            any(fault_id in c["cites"] for c in claims),
+        "named_fault": None if case.fault_word is None else
+            any(case.fault_word.lower() in c["text"].lower() for c in claims),
+        "claims": len(claims),
+        "dropped_claims": len(report["dropped_claims"]),
+        "stopped_because": report["stopped_because"],
+        "tokens": tokens_in + tokens_out,
+        "cost_usd": round(tokens_in / 1e6 * PRICE_IN + tokens_out / 1e6 * PRICE_OUT, 5),
+    }
+
+
+def run_case(case: Case, model: Callable) -> dict[str, Any]:
+    start = dict(getattr(model, "usage", {}) or {})
+    report = triage(case.alert, "demo", model=model, tools=tools_for(case))
+    end = getattr(model, "usage", None)
+    if end is not None:
+        report["model_usage"] = {k: end[k] - start.get(k, 0) for k in end}
+    return {"score": score(case, report), "report": report}
+
+
+def summary(scores: list[dict[str, Any]]) -> dict[str, Any]:
+    def rate(key):
+        values = [s[key] for s in scores if s[key] is not None]
+        return f"{sum(values)}/{len(values)}"
+    return {"cases": len(scores), "rules_correct": rate("rules_correct"),
+            "cited_fault": rate("cited_fault"), "named_fault": rate("named_fault"),
+            "dropped_claims": sum(s["dropped_claims"] for s in scores),
+            "cost_usd": round(sum(s["cost_usd"] for s in scores), 4)}
+
+
+def main(argv: list[str] | None = None) -> int:
+    from deepseek_model import KEY_ENV, DeepSeekModel, load_env_file
+    import os
+    parser = argparse.ArgumentParser(description="Score triage on fault cases.")
+    parser.add_argument("--output", type=Path)
+    args = parser.parse_args(argv)
+    key = os.environ.get(KEY_ENV) or load_env_file(
+        Path(__file__).resolve().parent / ".env").get(KEY_ENV)
+    if not key:
+        print(f"{KEY_ENV} is not set", file=sys.stderr)
+        return 2
+    model = DeepSeekModel(key)
+    results = [run_case(case, model) for case in CASES]
+    scores = [r["score"] for r in results]
+    document = {"summary": summary(scores), "scores": scores,
+                "reports": [r["report"] for r in results]}
+    if args.output:
+        args.output.parent.mkdir(parents=True, exist_ok=True)
+        args.output.write_text(json.dumps(document, indent=2) + "\n")
+    print(json.dumps({"summary": document["summary"], "scores": scores}, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
