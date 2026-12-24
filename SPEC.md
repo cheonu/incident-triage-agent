@@ -195,8 +195,11 @@ Results, 2026-12-23, DeepSeek deepseek-flash, 3 runs per case:
   retried only in the flaky case and made no extra calls elsewhere. Cost of
   21 runs: 2.7 cents.
 
-Not built yet, from the original plan: OpenTelemetry traces for every
-model and tool call, so a real triage run can be replayed and explained.
+Not built yet, from the original plan:
+- Fault cases still missing: voice not ready, webhook failure, expired
+  credential, noisy logs.
+- OpenTelemetry traces for every model and tool call, so a real triage run
+  can be replayed and explained.
 
 Limits: 7 cases, 3 runs each. The checks are loose (a keyword in a claim,
 not a full check that the claim is right). Every fault but one is visible in
