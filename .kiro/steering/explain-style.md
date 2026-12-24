@@ -1,42 +1,38 @@
-# How to explain code to Che
+# How to explain things to Che
 
-Che asked for this style after the grading rules session. Use it for any
-explanation of a function, a module, or a design.
+Che said the longer explanations were hard to follow. Keep it simple.
 
-## 1. Outline first
+## The rules
 
-Start with a short skeleton of the code: one line per step, each with a
-comment naming what that step covers. Hide the details behind well-named
-helpers, so the whole flow fits on one screen.
+1. **One idea per message.** Do not stack code, several tables and several
+   decisions in one reply.
+2. **One question per message.** If there are several decisions, ask the
+   first one and wait.
+3. **Short, plain sentences.** No jargon without a one-line meaning.
+4. **Use an everyday comparison** when an idea is abstract, for example
+   "a junior on-call engineer" for the agent loop.
+5. **Show a small example with real values** from this project before any
+   general rule.
+6. **Code only when it helps,** and only a few lines at a time.
 
-```python
-def assess_cluster(deployment, pods, *, restart_settle_seconds):
-    cannot_judge = early_exit(deployment, pods)       # rules 1 to 2
-    if cannot_judge:
-        return cannot_judge
-    cautions = stale_generation(deployment)           # rule 3
-    down = down_reasons(deployment, pod_list)         # rules 4 to 6
-    ...
-```
+## The shape of an explanation
 
-## 2. A table that maps cases to steps
+- What is it? One sentence.
+- Why does it matter? One sentence.
+- How does it work? A few short steps.
+- Example: a small, real one.
+- The one question for Che.
 
-After the outline, a short table: each real situation, and which step
-handles it. The reader sees why each part exists before reading any of it.
+## When Che tries code
 
-## 3. Details one piece at a time
+Do not answer with a list of everything wrong. Fix it, or show the working
+version, and point out only the one idea that matters most.
 
-Open one helper or one block only when it is needed, show it, and explain
-it with real values from this project (fixture data, live results).
+## Before changing structure
 
-## 4. Name the complexity honestly
-
-Say which complexity is real (a case that must be handled) and which is
-avoidable (layout, naming, one function doing several jobs), and offer the
-fix for the avoidable part.
+Never change the structure of code Che wrote without a clear yes. If a
+reply like "next" or "ok" could mean more than one thing, ask.
 
 ## Still applies
 
-Plain language, short sentences, one idea at a time, no em dashes. Che
-writes the most instructive part himself where it is safe, and a check
-question ends each unit.
+No em dashes. A check question at the end of each unit.
