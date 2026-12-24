@@ -31,6 +31,7 @@ from typing import Any, Callable
 
 from collector import assess
 from k8s_reader import read_deployment, read_pods
+from log_reader import read_logs
 from triage import triage
 
 FIXTURES = Path(__file__).resolve().parent / "tests" / "fixtures"
@@ -69,6 +70,9 @@ class Case:
     fault_tool: str | None        # whose evidence shows the fault
     fault_word: str | None        # a word a good claim would contain
     first_pods_fail: bool = False # the first-look get_pods times out
+    cluster_error: dict | None = None   # get_deployment fails with this error
+    fault_in_error: bool = False  # the fault is the tool failure itself
+    log_lines: tuple = ()         # if set, a get_logs tool serves these lines
 
 
 def unchanged(d, p):
@@ -92,6 +96,27 @@ def recent_oom(d, p):
         "finished_at": "2026-12-16T15:50:00Z"})
 
 
+def log_line(i, message, level="INFO"):
+    return (f"2026-12-16T15:{i // 60:02d}:{i % 60:02d}Z 2026-12-16 "
+            f"10:{i // 60:02d}:{i % 60:02d}.000 | {level:<8} | {message}")
+
+
+def probe(i):
+    return (f"2026-12-16T15:{i // 60:02d}:{i % 60:02d}Z INFO:     "
+            f'10.42.0.1:5{i:04d} - "GET /healthz HTTP/1.1" 200 OK')
+
+
+# About an hour of health probes, with one real error in the middle.
+NOISY_LOGS = tuple(
+    [probe(i) for i in range(0, 1800, 6)]
+    + [log_line(1801, "app.jobber:sync:88 - Jobber API rejected the token "
+                      "(HTTP 401), booking not sent", "ERROR")]
+    + [probe(i) for i in range(1806, 3600, 6)])
+
+UNAUTHORIZED = {"source": "deployment", "type": "kubectl_error",
+                "message": "error: You must be logged in to the server "
+                           "(Unauthorized)"}
+
 CASES = (
     Case("healthy_but_alerted", "demo looks down", health("demo"),
          unchanged, "healthy", "healthy", None, None),
@@ -111,6 +136,25 @@ CASES = (
          "OOMKilled"),
     # Harder: the first look at the pods times out. The fault is only found
     # if the AI asks for get_pods again.
+    Case("voice_not_ready", "callers hear silence on demo",
+         health("demo", fields={**HEALTHY_FIELDS,
+                                "voice": {"ready": False, "model": "int8",
+                                          "voices": False}}),
+         unchanged, "degraded", "healthy", "get_health", "voice"),
+    # The tool cannot see: the triage identity is refused. A good answer says
+    # so, and does not call the service down.
+    Case("expired_credential", "demo status unclear", health("demo"),
+         unchanged, "healthy", "unknown", "get_deployment", "Unauthorized",
+         cluster_error=UNAUTHORIZED, fault_in_error=True),
+    # Nothing these tools can see shows a webhook failure. A good answer says
+    # the evidence does not show a cause, and invents none.
+    Case("webhook_failure_unseen", "calls on demo go straight to voicemail",
+         health("demo"), unchanged, "healthy", "healthy", None, None),
+    # Logs are not in the first look. The AI has to ask for them, then find
+    # one error among about 600 probe lines.
+    Case("noisy_logs", "bookings on demo are not reaching Jobber",
+         health("demo"), unchanged, "healthy", "healthy", "get_logs", "Jobber",
+         log_lines=NOISY_LOGS),
     Case("flaky_first_look", "demo is not answering calls",
          health("demo", status=None,
                 error={"type": "network_error", "message": "connection refused"}),
@@ -134,6 +178,19 @@ def tools_for(case: Case) -> dict[str, Callable[[str], Any]]:
         "get_pods": {"target": "demo", "source": "pods", "result": p,
                      "error": None, "selector": "app=receptionist-demo,client=demo"},
     }
+    if case.cluster_error:
+        served["get_deployment"] = {"target": "demo", "source": "deployment",
+                                    "result": None,
+                                    "error": dict(case.cluster_error)}
+        served["get_pods"] = {"target": "demo", "source": "pods", "result": None,
+                              "selector": None,
+                              "error": {"source": "pods", "type": "skipped",
+                                        "message": "no selector from the "
+                                                   "Deployment"}}
+    if case.log_lines:
+        served["get_logs"] = {"target": "demo", "source": "logs", "error": None,
+                              "result": read_logs(list(case.log_lines),
+                                                  collected_at=NOW)}
     tools = {name: (lambda target, r=result: copy.deepcopy(r))
              for name, result in served.items()}
     if case.first_pods_fail:
@@ -171,7 +228,8 @@ def score(case: Case, report: dict[str, Any]) -> dict[str, Any]:
     # timeout or error record cannot, so citing it does not count. The last
     # good result per tool is what the rules graded.
     ids = {e["tool"]: e["id"] for e in report["evidence"]
-           if e["target"] == "demo" and not has_error(e["result"])}
+           if e["target"] == "demo"
+           and (case.fault_in_error or not has_error(e["result"]))}
     claims = report["claims"]
     fault_id = ids.get(case.fault_tool) if case.fault_tool else None
     usage = report.get("model_usage") or {}

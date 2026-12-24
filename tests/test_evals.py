@@ -1,4 +1,5 @@
 """Eval harness tests. A scripted fake AI: no network, no cost."""
+import json
 import sys
 import unittest
 from pathlib import Path
@@ -14,10 +15,15 @@ class GoodAI:
         self.case = case
 
     def __call__(self, request):
-        pods = [e for e in request["evidence"] if e["tool"] == "get_pods"]
-        if pods and all(e["result"].get("error") for e in pods):
+        evidence = request["evidence"]
+        pods = [e for e in evidence if e["tool"] == "get_pods"]
+        if len(pods) == 1 and pods[0]["result"].get("error") \
+                and not self.case.cluster_error:
             return {"call": {"tool": "get_pods", "target": "demo"}}  # try again
-        ids = {e["tool"]: e["id"] for e in request["evidence"]}
+        if self.case.fault_tool == "get_logs" and \
+                not any(e["tool"] == "get_logs" for e in evidence):
+            return {"call": {"tool": "get_logs", "target": "demo"}}
+        ids = {e["tool"]: e["id"] for e in evidence}
         cite = ids.get(self.case.fault_tool, "E1")
         word = self.case.fault_word or "nothing wrong"
         return {"answer": {"claims": [{"text": f"evidence shows {word}",
@@ -44,26 +50,30 @@ class EvalTests(unittest.TestCase):
         scores = [evals.run_case(c, GoodAI(c))["score"] for c in evals.CASES]
         s = evals.summary(scores)
         self.assertEqual((s["rules_correct"], s["cited_fault"], s["named_fault"]),
-                         ("7/7", "6/6", "6/6"))
+                         ("11/11", "9/9", "9/9"))
         self.assertEqual(s["dropped_claims"], 0)
         self.assertTrue(all(v == "1/1" for v in s["passed_every_run"].values()))
 
     def test_a_guessing_ai_scores_zero_and_its_claims_are_dropped(self):
         scores = [evals.run_case(c, GuessingAI())["score"] for c in evals.CASES]
         s = evals.summary(scores)
-        self.assertEqual((s["cited_fault"], s["named_fault"]), ("0/6", "0/6"))
-        self.assertEqual(s["dropped_claims"], 7)
+        self.assertEqual((s["cited_fault"], s["named_fault"]), ("0/9", "0/9"))
+        self.assertEqual(s["dropped_claims"], 11)
         # Without a retry, the flaky case never sees the crash loop.
-        self.assertEqual(s["rules_correct"], "6/7")
+        self.assertEqual(s["rules_correct"], "10/11")
 
     def test_cases_never_touch_the_cluster(self):
         for case in evals.CASES:
             tools = evals.tools_for(case)
-            self.assertEqual(sorted(tools),
-                             ["get_deployment", "get_health", "get_pods"])
+            self.assertTrue({"get_deployment", "get_health", "get_pods"}
+                            <= set(tools) <= {"get_deployment", "get_health",
+                                              "get_pods", "get_logs"})
             if case.first_pods_fail:
                 tools["get_pods"]("demo")        # use up the timed-out call
-            tools["get_pods"]("demo")["result"]["pods"].clear()
+            first = tools["get_pods"]("demo")
+            if first["result"] is None:
+                continue
+            first["result"]["pods"].clear()
             self.assertTrue(tools["get_pods"]("demo")["result"]["pods"])
 
     def test_no_real_client_names_in_cases(self):
@@ -146,6 +156,49 @@ class FalseAlarmTests(unittest.TestCase):
         s = evals.summary([self.run_with("Demo is down."),
                            self.run_with("All fine per E1.")])
         self.assertEqual(s["false_alarms"], 1)
+
+
+class NewCaseTests(unittest.TestCase):
+    def case(self, name):
+        return next(c for c in evals.CASES if c.name == name)
+
+    def test_voice_not_ready_is_degraded_health(self):
+        r = evals.run_case(self.case("voice_not_ready"),
+                           GoodAI(self.case("voice_not_ready")))["report"]
+        self.assertEqual(r["state"]["health"], "degraded")
+
+    def test_expired_credential_is_unknown_not_down(self):
+        case = self.case("expired_credential")
+        result = evals.run_case(case, GoodAI(case))
+        self.assertEqual(result["report"]["state"]["cluster"]["state"], "unknown")
+        self.assertTrue(result["score"]["cited_fault"])
+
+    def test_webhook_case_has_nothing_to_find(self):
+        case = self.case("webhook_failure_unseen")
+        self.assertIsNone(case.fault_tool)
+        tools = evals.tools_for(case)
+        self.assertNotIn("get_logs", tools)
+
+    def test_noisy_logs_hide_one_error_among_the_probes(self):
+        case = self.case("noisy_logs")
+        logs = evals.tools_for(case)["get_logs"]("demo")["result"]
+        self.assertGreater(logs["dropped_by_reason"]["access_ok"], 500)
+        self.assertEqual([k["level"] for k in logs["kept"]], ["ERROR"])
+        self.assertIn("Jobber", logs["kept"][0]["message"])
+        self.assertNotIn("10.42", json.dumps(logs))
+
+    def test_noisy_logs_need_an_extra_call(self):
+        case = self.case("noisy_logs")
+        result = evals.run_case(case, GoodAI(case))
+        self.assertEqual(result["score"]["extra_calls"], 1)
+        self.assertTrue(evals.passed(result["score"]))
+
+    def test_logs_are_not_in_the_first_look(self):
+        case = self.case("noisy_logs")
+        ai = GuessingAI()
+        result = evals.run_case(case, ai)
+        tools = [e["tool"] for e in result["report"]["evidence"]]
+        self.assertNotIn("get_logs", tools)
 
 
 class RepeatTests(unittest.TestCase):
