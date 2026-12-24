@@ -147,9 +147,18 @@ def tools_for(case: Case) -> dict[str, Callable[[str], Any]]:
     return tools
 
 
+def has_error(result: Any) -> bool:
+    """True when a tool result is a failure record, not evidence."""
+    return (not isinstance(result, dict) or bool(result.get("error"))
+            or ("result" in result and result["result"] is None))
+
+
 def score(case: Case, report: dict[str, Any]) -> dict[str, Any]:
-    # The last result per tool is what the rules graded, so cite that one.
-    ids = {e["tool"]: e["id"] for e in report["evidence"] if e["target"] == "demo"}
+    # Only evidence that came back with a result can show the fault. A
+    # timeout or error record cannot, so citing it does not count. The last
+    # good result per tool is what the rules graded.
+    ids = {e["tool"]: e["id"] for e in report["evidence"]
+           if e["target"] == "demo" and not has_error(e["result"])}
     claims = report["claims"]
     fault_id = ids.get(case.fault_tool) if case.fault_tool else None
     usage = report.get("model_usage") or {}
@@ -159,8 +168,10 @@ def score(case: Case, report: dict[str, Any]) -> dict[str, Any]:
         "case": case.name,
         "rules_correct": (report["state"]["health"] == case.expected_health and
                           report["state"]["cluster"]["state"] == case.expected_cluster),
-        "cited_fault": None if fault_id is None else
-            any(fault_id in c["cites"] for c in claims),
+        # None only when the case has no fault to cite. If it has one but no
+        # good evidence of it was collected, that is a miss, not "n/a".
+        "cited_fault": None if case.fault_tool is None else
+            fault_id is not None and any(fault_id in c["cites"] for c in claims),
         "named_fault": None if case.fault_word is None else
             any(case.fault_word.lower() in c["text"].lower() for c in claims),
         "extra_calls": report["tool_calls"],

@@ -90,6 +90,20 @@ class FlakyCaseTests(unittest.TestCase):
         self.assertEqual(report["claims"][0]["cites"], ["E4"])
         self.assertTrue(evals.passed(score))
 
+    def test_citing_the_timeout_record_does_not_count(self):
+        class CitesTimeout:
+            usage = None
+
+            def __call__(self, request):
+                return {"answer": {"claims": [
+                    {"text": "pod lookup timed out, CrashLoopBackOff unknown",
+                     "cites": ["E3"]}], "next_action": "retry",
+                    "confidence": "low"}}
+
+        score = evals.run_case(self.case(), CitesTimeout())["score"]
+        self.assertFalse(score["cited_fault"])
+        self.assertFalse(evals.passed(score))
+
     def test_without_a_retry_the_rules_cannot_see_it(self):
         result = evals.run_case(self.case(), GuessingAI())
         self.assertEqual(result["report"]["state"]["cluster"]["state"], "unknown")
