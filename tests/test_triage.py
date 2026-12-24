@@ -15,7 +15,11 @@ ENV = {"production": "prod", "demo": "demo"}
 def fake_tools(calls):
     def get_health(target):
         calls.append(("get_health", target))
-        return {"target": target, "evidence": {},
+        return {"target": target,
+                "evidence": {"http_status": 200, "fields": {
+                    "status": "ok", "business": "ComfortLine Heating and Air",
+                    "uptime_seconds": 100.0, "database": {"ok": True},
+                    "new_field_from_the_server": "something sensitive"}},
                 "assessment": {"state": "healthy", "reasons": ["x"]}}
 
     def get_deployment(target):
@@ -164,6 +168,38 @@ class BadCallTests(unittest.TestCase):
         r = triage("x", "demo", model=FakeAI(answer()), tools=tools)
         self.assertEqual(r["evidence"][2]["result"], {"error": "TimeoutError"})
         self.assertEqual(r["state"]["cluster"]["state"], "unknown")
+
+
+class WhatTheAISeesTests(unittest.TestCase):
+    def test_business_name_never_reaches_the_ai(self):
+        ai = FakeAI({"call": {"tool": "get_health", "target": "production"}},
+                    answer())
+        run(ai)
+        for request in ai.seen:
+            self.assertNotIn("ComfortLine", json.dumps(request))
+
+    def test_unlisted_fields_are_hidden_too(self):
+        ai = FakeAI(answer())
+        run(ai)
+        self.assertNotIn("new_field_from_the_server", json.dumps(ai.seen[0]))
+
+    def test_useful_fields_still_reach_the_ai(self):
+        ai = FakeAI(answer())
+        run(ai)
+        fields = ai.seen[0]["evidence"][0]["result"]["evidence"]["fields"]
+        self.assertEqual(fields, {"status": "ok", "uptime_seconds": 100.0,
+                                  "database": {"ok": True}})
+
+    def test_the_local_report_keeps_everything(self):
+        r = run(FakeAI(answer()))
+        fields = r["evidence"][0]["result"]["evidence"]["fields"]
+        self.assertEqual(fields["business"], "ComfortLine Heating and Air")
+
+    def test_hiding_does_not_change_ids(self):
+        ai = FakeAI(answer())
+        run(ai)
+        self.assertEqual([e["id"] for e in ai.seen[0]["evidence"]],
+                         ["E1", "E2", "E3"])
 
 
 if __name__ == "__main__":

@@ -12,6 +12,7 @@ AI reply, one of:
 
 from __future__ import annotations
 
+import copy
 from typing import Any, Callable
 
 from citations import check_citations
@@ -21,6 +22,26 @@ from targets import TARGETS
 
 MAX_STEPS = 8   # tool calls the AI may ask for in one run
 BASELINE = ("get_health", "get_deployment", "get_pods")
+
+# Health fields the AI may see. An allowlist: a field added to the health
+# endpoint later stays hidden until someone adds it here on purpose.
+# "business" is left out: it names the client, and the AI does not need it.
+MODEL_HEALTH_FIELDS = ("status", "timezone", "local_time", "uptime_seconds",
+                       "sessions", "streams", "database", "voice", "sms",
+                       "email")
+
+
+def for_model(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The evidence as the AI is allowed to see it. The full copy stays local."""
+    shown = copy.deepcopy(items)
+    for item in shown:
+        if item["tool"] != "get_health" or not isinstance(item["result"], dict):
+            continue
+        evidence = item["result"].get("evidence")
+        if isinstance(evidence, dict) and isinstance(evidence.get("fields"), dict):
+            evidence["fields"] = {k: v for k, v in evidence["fields"].items()
+                                  if k in MODEL_HEALTH_FIELDS}
+    return shown
 
 
 def rules_state(log: EvidenceLog, target: str) -> dict[str, Any]:
@@ -59,7 +80,8 @@ def triage(alert: str, target: str, *,
     answer, stopped, tool_calls = None, "step_limit", 0
     for _turn in range(max_steps + 1):                 # 2. ask the AI
         request = {"alert": alert, "target": target,
-                   "evidence": log.items(), "tools": sorted(tools),
+                   "evidence": for_model(log.items()),
+                   "tools": sorted(tools),
                    "calls_left": max_steps - tool_calls}
         try:
             reply = model(request)
@@ -77,7 +99,7 @@ def triage(alert: str, target: str, *,
             break
         name, on = call.get("tool"), call.get("target")
         if name not in tools:
-            rejected.append("name not in tools")
+            rejected.append(f"unknown tool {name!r}")
             continue
         # TODO (Che): if name is not one of the tools, add a reason to
         # rejected and skip to the next turn.
