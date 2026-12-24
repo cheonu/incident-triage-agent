@@ -1,7 +1,7 @@
 # Incident triage agent for CanAnswer: spec
 
 Status: Units 1 to 4 built and run live. Unit 3 is connected to Kiro over
-stdio. Unit 5 (evals) in progress.
+stdio. Unit 5 (evals) started: 7 fault cases, 21 of 21 runs passing.
 
 ## Problem
 
@@ -173,12 +173,32 @@ it. Cost: 1,300 input and 560 output tokens, about 0.1 cent.
 Not built yet: a cost limit per run (tokens are counted and reported), and
 the stricter citation check that the quoted value appears in the evidence.
 
-### Unit 5: evals and tracing
+### Unit 5: evals (started)
 
-A fixed eval set of real and injected faults: bad deploy, database down,
-voice not ready, webhook failure, expired credential, noisy logs, and the
-healthy case that must not alarm. OpenTelemetry traces for every model and
-tool call. Results reported as numbers, not impressions.
+`evals.py` runs the real triage loop and the real AI on fixed fault cases.
+Each case serves broken copies of the committed fixtures through fake tools,
+so the live cluster is never touched and no real client name is sent.
+
+Cases: healthy but alerted, CrashLoopBackOff, health HTTP 500, database not
+ok, running an old image, out-of-memory restart 10 minutes ago, and a flaky
+first look where the pods lookup times out and only a retry finds the fault.
+
+Scores per run: rules state correct, a kept claim cites good evidence of the
+fault (a timeout record does not count), a kept claim names the fault,
+claims dropped, extra tool calls, cost.
+
+Results, 2026-12-23, DeepSeek deepseek-flash, 3 runs per case:
+- Before the retry rule: 18 of 21 runs passed. The flaky case failed every
+  time: the AI reported the timeout honestly but never retried.
+- After adding one prompt rule ("If a tool failed or timed out, call it
+  again once before answering"): 21 of 21 passed, 0 claims dropped. The AI
+  retried only in the flaky case and made no extra calls elsewhere. Cost of
+  21 runs: 2.7 cents.
+
+Limits: 7 cases, 3 runs each. The checks are loose (a keyword in a claim,
+not a full check that the claim is right). Every fault but one is visible in
+the first look. Not yet measured: time to diagnosis, and runs against real
+incidents.
 
 ## Success metrics
 
