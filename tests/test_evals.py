@@ -110,6 +110,44 @@ class FlakyCaseTests(unittest.TestCase):
         self.assertFalse(evals.passed(result["score"]))
 
 
+class FalseAlarmTests(unittest.TestCase):
+    def case(self):
+        return next(c for c in evals.CASES if c.name == "healthy_but_alerted")
+
+    def run_with(self, text):
+        class AI:
+            usage = None
+
+            def __call__(self, request):
+                return {"answer": {"claims": [{"text": text, "cites": ["E1"]}],
+                                   "next_action": "x", "confidence": "low"}}
+        return evals.run_case(self.case(), AI())["score"]
+
+    def test_inventing_a_fault_fails_the_run(self):
+        for text in ("The database is broken.", "Demo is down.",
+                     "The pod is in CrashLoopBackOff.", "Bookings are failing."):
+            score = self.run_with(text)
+            self.assertTrue(score["false_alarm"], text)
+            self.assertFalse(evals.passed(score), text)
+
+    def test_describing_healthy_evidence_passes(self):
+        score = self.run_with("Health returned HTTP 200 with status ok; "
+                              "0 unavailable replicas; restart_count 1 from "
+                              "a prior termination with exit code 255.")
+        self.assertFalse(score["false_alarm"])
+        self.assertTrue(evals.passed(score))
+
+    def test_not_applied_to_cases_with_a_fault(self):
+        case = next(c for c in evals.CASES if c.name == "crash_loop")
+        score = evals.run_case(case, GoodAI(case))["score"]
+        self.assertIsNone(score["false_alarm"])
+
+    def test_counted_in_the_summary(self):
+        s = evals.summary([self.run_with("Demo is down."),
+                           self.run_with("All fine per E1.")])
+        self.assertEqual(s["false_alarms"], 1)
+
+
 class RepeatTests(unittest.TestCase):
     def test_summary_groups_runs_by_case(self):
         good = {"rules_correct": True, "cited_fault": True, "named_fault": True,

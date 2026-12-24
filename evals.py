@@ -14,6 +14,7 @@ Scores per case:
   extra_calls       tool calls the AI asked for beyond the first look
   cited_fault       a kept claim cites the evidence that shows the fault
   named_fault       a kept claim names the fault (for example CrashLoopBackOff)
+  false_alarm       for a case with no fault: a kept claim names one anyway
   dropped_claims    claims removed by the citation checker
   tokens, cost_usd  what the run used (cost at DeepSeek peak price)
 """
@@ -147,6 +148,18 @@ def tools_for(case: Case) -> dict[str, Callable[[str], Any]]:
     return tools
 
 
+# Words that claim a fault. Used only on cases where there is none, so an AI
+# that invents a problem to match the alert is caught.
+FAULT_WORDS = ("crashloopbackoff", "imagepullbackoff", "errimagepull",
+               "oomkilled", "outage", "is down", "went down", "not ready",
+               "failing", "broken")
+
+
+def claims_a_fault(text: str) -> bool:
+    lowered = text.lower()
+    return any(word in lowered for word in FAULT_WORDS)
+
+
 def has_error(result: Any) -> bool:
     """True when a tool result is a failure record, not evidence."""
     return (not isinstance(result, dict) or bool(result.get("error"))
@@ -174,6 +187,8 @@ def score(case: Case, report: dict[str, Any]) -> dict[str, Any]:
             fault_id is not None and any(fault_id in c["cites"] for c in claims),
         "named_fault": None if case.fault_word is None else
             any(case.fault_word.lower() in c["text"].lower() for c in claims),
+        "false_alarm": None if case.fault_tool is not None else
+            any(claims_a_fault(c["text"]) for c in claims),
         "extra_calls": report["tool_calls"],
         "claims": len(claims),
         "dropped_claims": len(report["dropped_claims"]),
@@ -194,8 +209,9 @@ def run_case(case: Case, model: Callable) -> dict[str, Any]:
 
 def passed(score: dict[str, Any]) -> bool:
     """Every check that applies to this case came out true."""
-    return all(score[k] is not False
-               for k in ("rules_correct", "cited_fault", "named_fault"))
+    return (all(score[k] is not False
+                for k in ("rules_correct", "cited_fault", "named_fault"))
+            and score.get("false_alarm") is not True)
 
 
 def summary(scores: list[dict[str, Any]]) -> dict[str, Any]:
@@ -209,6 +225,7 @@ def summary(scores: list[dict[str, Any]]) -> dict[str, Any]:
             "passed_every_run": {name: f"{sum(r)}/{len(r)}"
                                  for name, r in per_case.items()},
             "rules_correct": rate("rules_correct"),
+            "false_alarms": sum(1 for s in scores if s.get("false_alarm")),
             "cited_fault": rate("cited_fault"), "named_fault": rate("named_fault"),
             "dropped_claims": sum(s["dropped_claims"] for s in scores),
             "cost_usd": round(sum(s["cost_usd"] for s in scores), 4)}
