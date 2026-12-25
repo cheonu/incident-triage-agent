@@ -8,18 +8,24 @@ Settings, from the environment or .env:
   TRIAGE_TRACE_WRITER   the service account email, for example
                         triage-trace-writer@my-project.iam.gserviceaccount.com
 
-Each copy runs as the writer account through impersonation, so no key file
-exists. The writer can only add files, never overwrite, so every upload gets
-a new name. Only finished days (UTC date before today) are uploaded, each
+Each upload runs as the writer account through impersonation, so no key
+file exists: gcloud hands out a token that lasts about an hour, kept in
+memory only, never printed or saved. The file goes straight to the storage
+API with ifGenerationMatch=0 ("only if this name is new"), which needs only
+the create permission the add-only writer has. Every upload gets a new name. Only finished days (UTC date before today) are uploaded, each
 once; a local list of uploaded days is kept in runs/traces/.uploaded.
 """
 
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import subprocess
 import sys
+import urllib.error
+import urllib.parse
+import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable, Mapping
@@ -42,6 +48,54 @@ def destination(bucket: str, path: Path, when: datetime) -> str:
     return f"{bucket.rstrip('/')}/traces/{path.stem}/upload-{stamp}.jsonl"
 
 
+UPLOAD_URL = "https://storage.googleapis.com/upload/storage/v1/b/{bucket}/o"
+
+
+class UploadError(Exception):
+    """An upload step failed. The message never contains the token."""
+
+
+def writer_token(writer: str, runner: Callable[..., subprocess.CompletedProcess]
+                 ) -> str:
+    """A short-lived token for the writer account. Never printed."""
+    try:
+        result = runner(["gcloud", "auth", "print-access-token",
+                         f"--impersonate-service-account={writer}"],
+                        capture_output=True, text=True, timeout=60)
+    except FileNotFoundError:
+        raise UploadError("gcloud was not found on PATH") from None
+    except subprocess.TimeoutExpired:
+        raise UploadError("gcloud took too long to hand out a token") from None
+    token = (result.stdout or "").strip()
+    if result.returncode != 0 or not token:
+        last = (result.stderr or "").strip().splitlines()[-1:] or ["no detail"]
+        raise UploadError(f"could not borrow the writer account: {last[0][:300]}")
+    return token
+
+
+def upload_one(path: Path, target: str, token: str, *,
+               opener: Callable[..., object] = urllib.request.urlopen) -> None:
+    """Create target from path, only if no object has that name yet."""
+    bucket, _, name = target.removeprefix("gs://").partition("/")
+    query = urllib.parse.urlencode({"uploadType": "media", "name": name,
+                                    "ifGenerationMatch": "0"})
+    request = urllib.request.Request(
+        UPLOAD_URL.format(bucket=urllib.parse.quote(bucket)) + "?" + query,
+        data=path.read_bytes(), method="POST",
+        headers={"Authorization": f"Bearer {token}",
+                 "Content-Type": "application/x-ndjson"})
+    try:
+        with opener(request, timeout=120) as response:
+            json.loads(response.read() or b"{}")
+    except urllib.error.HTTPError as exc:
+        reason = {403: "the writer is not allowed to add this file",
+                  412: "a file with this name already exists"}.get(exc.code, "")
+        raise UploadError(f"storage said HTTP {exc.code} {reason}".strip()) from None
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        raise UploadError(f"could not reach Google Cloud Storage: "
+                          f"{type(exc).__name__}") from None
+
+
 def finished_days(trace_dir: Path, today: str, done: set[str]) -> list[Path]:
     return [p for p in sorted(trace_dir.glob("*.jsonl"))
             if p.stem < today and p.stem not in done]
@@ -51,6 +105,7 @@ def main(argv: list[str] | None = None, *,
          environ: Mapping[str, str] | None = None,
          env_file: Path = HERE / ".env", trace_dir: Path = TRACE_DIR,
          runner: Callable[..., subprocess.CompletedProcess] = subprocess.run,
+         opener: Callable[..., object] = urllib.request.urlopen,
          clock: Callable[[], datetime] = now_utc) -> int:
     parser = argparse.ArgumentParser(description="Upload finished trace days.")
     parser.add_argument("--dry-run", action="store_true")
@@ -76,28 +131,22 @@ def main(argv: list[str] | None = None, *,
         print("nothing to upload: no finished day that is not uploaded yet")
         return 0
 
+    if args.dry_run:
+        for path in days:
+            print(f"would upload {path.name} -> {destination(bucket, path, when)}")
+        return 0
+
+    try:
+        token = writer_token(writer, runner)
+    except UploadError as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
     for path in days:
         target = destination(bucket, path, when)
-        if args.dry_run:
-            print(f"would upload {path.name} -> {target}")
-            continue
-        # --if-generation-match=0: upload only if no object has this name.
-        # Google checks it, so gcloud does not read the destination first,
-        # which the add-only writer is not allowed to do.
-        command = ["gcloud", "storage", "cp", "--if-generation-match=0",
-                   f"--impersonate-service-account={writer}", str(path), target]
         try:
-            result = runner(command, capture_output=True, text=True, timeout=120)
-        except FileNotFoundError:
-            print("gcloud was not found on PATH", file=sys.stderr)
-            return 2
-        except subprocess.TimeoutExpired:
-            print(f"upload of {path.name} timed out", file=sys.stderr)
-            return 1
-        if result.returncode != 0:
-            last = (result.stderr or "").strip().splitlines()[-1:] or ["no detail"]
-            print(f"upload of {path.name} failed: {last[0][:300]}",
-                  file=sys.stderr)
+            upload_one(path, target, token, opener=opener)
+        except UploadError as exc:
+            print(f"upload of {path.name} failed: {exc}", file=sys.stderr)
             return 1
         with ledger.open("a") as f:
             f.write(path.stem + "\n")
