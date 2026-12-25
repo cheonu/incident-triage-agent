@@ -229,6 +229,20 @@ not a full check that the claim is right). Every fault but one is visible in
 the first look. Not yet measured: time to diagnosis, and runs against real
 incidents.
 
+## Reuse for other apps (decided, not built)
+
+Decision, 2026-12-25: each app gets its own copy of the agent, not one
+installation watching many apps. Each copy has its own credentials
+(triage-reader identity, trace writer, AI key), its own bucket, and its own
+traces, so one app's data and access never mix with another's.
+
+To make a copy cheap, the CanAnswer details now written into the code move
+into one config file per app: targets, health fields and health rules, log
+format, privacy rules (what is never kept), the AI's description of the
+app and the health fields it may see, and the eval fixtures and cases. The
+generic parts stay as they are: the Kubernetes readers, assess_cluster, the
+triage loop, citations, tracing and upload.
+
 ## Success metrics
 
 Measured in Unit 5, defined now so the build aims at them.
