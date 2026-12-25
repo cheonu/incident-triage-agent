@@ -129,7 +129,8 @@ class CliTests(unittest.TestCase):
                 code = triage_cli.main(
                     ["--target", "demo"], environ=environ, env_file=env_file,
                     make_model=make_model or (lambda key: None),
-                    make_tools=make_tools or (lambda kubectl: {}))
+                    make_tools=make_tools or (lambda kubectl: {}),
+                    trace_dir=Path(tmp) / "traces")
             return code, out.getvalue(), err.getvalue()
 
     def test_refuses_without_a_key(self):
@@ -160,6 +161,23 @@ class CliTests(unittest.TestCase):
         report = json.loads(out)
         self.assertEqual(report["stopped_because"], "answered")
         self.assertEqual(report["model_usage"], {"calls": 1})
+
+    def test_tests_never_write_to_the_real_trace_folder(self):
+        real = triage_cli.TRACE_DIR
+        before = {p: p.stat().st_size for p in real.glob("*.jsonl")} \
+            if real.exists() else {}
+
+        class Fake:
+            usage = None
+
+            def __call__(self, request):
+                return {"answer": {"claims": []}}
+
+        self.run_cli({}, env_text=f"DEEPSEEK_API_KEY={KEY}",
+                     make_model=lambda key: Fake())
+        after = {p: p.stat().st_size for p in real.glob("*.jsonl")} \
+            if real.exists() else {}
+        self.assertEqual(before, after)
 
     def test_broken_kubeconfig_stops_before_the_ai(self):
         calls = []
