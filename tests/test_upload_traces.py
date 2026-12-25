@@ -52,6 +52,7 @@ class UploadTests(unittest.TestCase):
         first = gcloud.commands[0]
         self.assertEqual(first[:3], ["gcloud", "storage", "cp"])
         self.assertIn(f"--impersonate-service-account={WRITER}", first)
+        self.assertIn("--if-generation-match=0", first)
         self.assertEqual(first[-1], f"{BUCKET}/traces/2026-12-23/"
                                     "upload-20261225T190512Z.jsonl")
 

@@ -81,7 +81,10 @@ def main(argv: list[str] | None = None, *,
         if args.dry_run:
             print(f"would upload {path.name} -> {target}")
             continue
-        command = ["gcloud", "storage", "cp",
+        # --if-generation-match=0: upload only if no object has this name.
+        # Google checks it, so gcloud does not read the destination first,
+        # which the add-only writer is not allowed to do.
+        command = ["gcloud", "storage", "cp", "--if-generation-match=0",
                    f"--impersonate-service-account={writer}", str(path), target]
         try:
             result = runner(command, capture_output=True, text=True, timeout=120)
