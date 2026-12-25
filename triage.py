@@ -13,7 +13,10 @@ AI reply, one of:
 from __future__ import annotations
 
 import copy
+import json
 from typing import Any, Callable
+
+from opentelemetry import trace
 
 from citations import check_citations
 from cluster_assess import assess_cluster
@@ -57,37 +60,87 @@ def rules_state(log: EvidenceLog, target: str) -> dict[str, Any]:
                 restart_settle_seconds=TARGETS[target].restart_settle_seconds)}
 
 
+def tokens(model: Any) -> dict[str, int]:
+    usage = getattr(model, "usage", None) or {}
+    return {"prompt": usage.get("prompt_tokens", 0),
+            "completion": usage.get("completion_tokens", 0)}
+
+
 def triage(alert: str, target: str, *,
            model: Callable[[dict[str, Any]], dict[str, Any]],
            tools: dict[str, Callable[[str], Any]],
-           max_steps: int = MAX_STEPS) -> dict[str, Any]:
-    """Run one triage. Never raises for a bad AI reply or a failing tool."""
+           max_steps: int = MAX_STEPS,
+           tracer: trace.Tracer | None = None) -> dict[str, Any]:
+    """Run one triage. Never raises for a bad AI reply or a failing tool.
+
+    tracer records each tool call and AI turn as a span. Without one, the
+    global OpenTelemetry tracer is used, which does nothing until a provider
+    is set up, so tracing is off by default.
+    """
     if target not in TARGETS:
         raise ValueError("unknown target")
+    tracer = tracer or trace.get_tracer("canswer-triage")
+    with tracer.start_as_current_span("triage") as root:
+        root.set_attribute("triage.alert", alert)
+        root.set_attribute("triage.target", target)
+        report = _triage(alert, target, model=model, tools=tools,
+                         max_steps=max_steps, tracer=tracer)
+        root.set_attribute("triage.stopped_because", report["stopped_because"])
+        root.set_attribute("triage.tool_calls", report["tool_calls"])
+        root.set_attribute("triage.claims_kept", len(report["claims"]))
+        root.set_attribute("triage.claims_dropped", len(report["dropped_claims"]))
+        root.set_attribute("triage.state", json.dumps(report["state"]))
+        root.set_attribute("triage.next_action", report["next_action"] or "")
+        return report
+
+
+def _triage(alert, target, *, model, tools, max_steps, tracer):
     log = EvidenceLog()
     rejected: list[str] = []
 
     def run_tool(name: str, on: str) -> None:
-        try:
-            log.add(name, on, tools[name](on))
-        except Exception as exc:                       # a tool failing is evidence
-            log.add(name, on, {"error": type(exc).__name__})
+        with tracer.start_as_current_span(f"tool {name}") as span:
+            span.set_attribute("tool.name", name)
+            span.set_attribute("tool.target", on)
+            try:
+                evidence_id = log.add(name, on, tools[name](on))
+                span.set_attribute("tool.outcome", "ok")
+            except Exception as exc:                   # a tool failing is evidence
+                evidence_id = log.add(name, on, {"error": type(exc).__name__})
+                span.set_attribute("tool.outcome", "error")
+            span.set_attribute("evidence.id", evidence_id)
+            seen = for_model(log.items())[-1]["result"]  # as the AI saw it
+            span.set_attribute("tool.content", json.dumps(seen))
 
     for name in BASELINE:                              # 1. fixed first look
         if name in tools:
             run_tool(name, target)
 
     answer, stopped, tool_calls = None, "step_limit", 0
-    for _turn in range(max_steps + 1):                 # 2. ask the AI
+    for turn in range(1, max_steps + 2):               # 2. ask the AI
         request = {"alert": alert, "target": target,
                    "evidence": for_model(log.items()),
                    "tools": sorted(tools),
                    "calls_left": max_steps - tool_calls}
-        try:
-            reply = model(request)
-        except Exception as exc:
-            stopped = f"model_error: {type(exc).__name__}"
-            break
+        with tracer.start_as_current_span(f"ai turn {turn}") as span:
+            before = tokens(model)
+            span.set_attribute("ai.request", json.dumps(request))
+            try:
+                reply = model(request)
+            except Exception as exc:
+                span.set_attribute("ai.outcome", "error")
+                span.set_attribute("ai.error", type(exc).__name__)
+                stopped = f"model_error: {type(exc).__name__}"
+                break
+            after = tokens(model)
+            span.set_attribute("ai.prompt_tokens", after["prompt"] - before["prompt"])
+            span.set_attribute("ai.completion_tokens",
+                               after["completion"] - before["completion"])
+            span.set_attribute("ai.reply", json.dumps(reply, default=str))
+            span.set_attribute("ai.outcome",
+                               "answer" if isinstance(reply, dict) and "answer" in reply
+                               else "call" if isinstance(reply, dict) and "call" in reply
+                               else "invalid")
         if isinstance(reply, dict) and "answer" in reply:
             answer, stopped = reply["answer"], "answered"
             break

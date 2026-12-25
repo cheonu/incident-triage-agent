@@ -24,8 +24,10 @@ from live_collector import (fetch_deployment, fetch_pods, selector_string,
 from server_settings import StartupError, settings_from_env
 from targets import TARGETS
 from triage import triage
+from tracing import file_tracer_provider, open_private
 
 ENV_FILE = Path(__file__).resolve().parent / ".env"
+TRACE_DIR = Path(__file__).resolve().parent / "runs" / "traces"
 
 
 def build_tools(kubectl: Callable[[list[str]], str] | None
@@ -64,12 +66,17 @@ def main(argv: list[str] | None = None, *,
          environ: Mapping[str, str] | None = None,
          env_file: Path = ENV_FILE,
          make_model: Callable[[str], Any] = DeepSeekModel,
-         make_tools: Callable[..., dict] = build_tools) -> int:
+         make_tools: Callable[..., dict] = build_tools,
+         trace_dir: Path = TRACE_DIR) -> int:
     parser = argparse.ArgumentParser(description="Run one read-only triage.")
     parser.add_argument("--target", choices=sorted(TARGETS), required=True)
     parser.add_argument("--alert", default="check this target")
     parser.add_argument("--output", type=Path,
                         help="Also write the report JSON to this path.")
+    parser.add_argument("--trace-dir", type=Path, default=trace_dir,
+                        help="Where trace files go (default runs/traces).")
+    parser.add_argument("--no-trace", action="store_true",
+                        help="Do not write a trace.")
     args = parser.parse_args(argv)
 
     environ = os.environ if environ is None else environ
@@ -87,8 +94,18 @@ def main(argv: list[str] | None = None, *,
     for note in settings.notes:
         print(f"triage: {note}", file=sys.stderr)
 
-    report = triage(args.alert, args.target, model=model,
-                    tools=make_tools(settings.kubectl))
+    tracer, provider, stream = None, None, None
+    if not args.no_trace:
+        stream = open_private(args.trace_dir / f"{utc_now()[:10]}.jsonl")
+        provider = file_tracer_provider(stream)
+        tracer = provider.get_tracer("canswer-triage")
+    try:
+        report = triage(args.alert, args.target, model=model,
+                        tools=make_tools(settings.kubectl), tracer=tracer)
+    finally:
+        if provider is not None:
+            provider.shutdown()
+            stream.close()
     report["model_usage"] = getattr(model, "usage", None)
     text = json.dumps(report, indent=2)
     if args.output:

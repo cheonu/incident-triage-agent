@@ -1,2 +1,5 @@
-# Units 1 and 2 need nothing. Unit 3 (the MCP server) needs this.
+# Units 1 and 2 need nothing. Unit 3 (the MCP server) needs mcp.
+# Unit 5 tracing needs the two OpenTelemetry packages.
 mcp==2.4.0
+opentelemetry-api==1.46.2
+opentelemetry-sdk==1.46.2
