@@ -1,7 +1,8 @@
 # Incident triage agent for CanAnswer: spec
 
 Status: Units 1 to 4 built and run live. Unit 3 is connected to Kiro over
-stdio. Unit 5 (evals): 11 fault cases, 33 of 33 runs passing; tracing not built.
+stdio. Unit 5: 11 eval cases, 33 of 33 runs passing; tracing built, traces
+kept 90 days in GCS.
 
 ## Problem
 
@@ -207,9 +208,21 @@ Results, 2026-12-23, DeepSeek deepseek-flash, 3 runs per case:
   dropped. Extra calls only where needed: the flaky pods retry, the
   credential retry, and asking for logs. Cost of 33 runs: 4.3 cents.
 
-Not built yet, from the original plan:
-- OpenTelemetry traces for every model and tool call, so a real triage run
-  can be replayed and explained.
+Tracing (built): every triage run writes OpenTelemetry spans, one per tool
+call and AI turn under one "triage" span, to runs/traces/<UTC date>.jsonl
+(owner-only). Spans hold what the AI saw, so no client business name.
+Each tool span carries its evidence id, so a claim citing E3 leads to the
+exact span: when it ran, how long it took, and what it returned.
+- show_trace.py prints a run as a tree.
+- send_to_jaeger.py posts recorded files to a local Jaeger (OTLP/HTTP on
+  127.0.0.1 only) for a timeline view.
+- upload_traces.py copies finished days to gs://<project>-triage-traces in
+  Montreal: versioned, never public, deleted after 90 days (old versions 30
+  days later, so 120 at most). It runs as triage-trace-writer, which may only
+  create objects in that bucket, through impersonation, so no key file
+  exists. Uploads go through the storage API with ifGenerationMatch=0,
+  because gcloud storage cp reads the destination first, which the writer
+  is not allowed to do.
 
 Limits: 7 cases, 3 runs each. The checks are loose (a keyword in a claim,
 not a full check that the claim is right). Every fault but one is visible in
