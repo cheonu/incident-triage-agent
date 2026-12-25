@@ -154,8 +154,6 @@ def _triage(alert, target, *, model, tools, max_steps, tracer):
         if name not in tools:
             rejected.append(f"unknown tool {name!r}")
             continue
-        # TODO (Che): if name is not one of the tools, add a reason to
-        # rejected and skip to the next turn.
         if on not in TARGETS:
             rejected.append(f"unknown target {on!r}")
             continue
